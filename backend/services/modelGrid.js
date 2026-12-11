@@ -124,6 +124,12 @@ export async function fetchModelPoint({ lat, lon, depth = 0, time = null } = {})
         let rows = [];
         try {
           rows = parseTable(await fetchErddapJson(url, { timeoutMs: 20000 }));
+          // fetchErddapJson turns 404 "no matching results" into [] without throwing;
+          // fall back to the latest available grid ('last') when the float's date is newer than the model coverage.
+          if (rows.length === 0 && stamp !== 'last') {
+            const fallbackUrl = buildGridUrl(base, actual, buildRanges('last'));
+            rows = parseTable(await fetchErddapJson(fallbackUrl, { timeoutMs: 20000 }));
+          }
         } catch (fetchErr) {
           // If a specific timestamp is outside coverage, query the latest available grid ('last')
           if (stamp !== 'last') {

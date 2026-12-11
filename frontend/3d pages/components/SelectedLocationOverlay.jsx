@@ -20,21 +20,25 @@ export function SelectedLocationOverlay() {
   }, []);
 
   // Also sync from Zustand activeInstrument
+  const activeInstrumentDepth = useOceanStore(state => state.activeInstrumentDepth);
   useEffect(() => {
-    if (activeInstrument && activeInstrument.lat && activeInstrument.lon) {
+    if (!activeInstrument) return;
+    const lat = activeInstrument.lat ?? activeInstrument.geoCoordinates?.lat;
+    const lon = activeInstrument.lon ?? activeInstrument.geoCoordinates?.lon;
+    if (lat != null && lon != null) {
       setLocation(prev => ({
         ...prev,
-        floatId: activeInstrument.id || activeInstrument.floatId || prev?.floatId || "",
+        floatId: activeInstrument.floatId || activeInstrument.id || prev?.floatId || "",
         name: activeInstrument.name || prev?.name || "",
         sea: activeInstrument.sea || prev?.sea || "Indian Ocean",
         region: activeInstrument.region || prev?.region || "",
-        lat: activeInstrument.lat,
-        lon: activeInstrument.lon,
-        depth: activeInstrument.depthMeters || activeInstrument.depth || prev?.depth || 0,
+        lat,
+        lon,
+        depth: activeInstrumentDepth ?? activeInstrument.depthMeters ?? activeInstrument.depth ?? prev?.depth ?? 0,
         status: activeInstrument.status || prev?.status || "active"
       }));
     }
-  }, [activeInstrument]);
+  }, [activeInstrument, activeInstrumentDepth]);
 
   const handlePointerDown = (e) => {
     if (e.target.closest('.overlay-controls') || e.target.closest('.search-input')) return;

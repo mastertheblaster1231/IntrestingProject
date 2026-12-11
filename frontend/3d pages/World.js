@@ -10,6 +10,7 @@ import { createOrbitalDiveController } from "./orbitalDive.js";
 import { getRealArgoPoints, ARGO_FLEET_CONFIG } from "./argoFleetService.js";
 import { useOceanStore } from "./useOceanStore.js";
 import { apiUrl } from "../services/api.js";
+import { saveSelectedArgoFloat } from "./instruments.js";
 
 // ============================================================================
 // ⚙️ ANCHOR & BADGE SIZE CONFIGURATION (User Configurable)
@@ -2419,7 +2420,19 @@ export async function selectStation(id, opts = {}) {
   });
 
   // 1. Open the sidebar INSTANTLY with the clicked marker's known metadata,
-  // so a click always shows something even while the live fetch is in flight.
+  // and persist the selected Argo float so ocean.html shows this exact float.
+  saveSelectedArgoFloat({
+    id: point.id,
+    floatId: point.wmoId || point.id,
+    wmoId: point.wmoId || point.id,
+    name: point.name || `Argo Float #${point.id}`,
+    lat: point.lat,
+    lon: point.lon,
+    sea: point.sea || point.basin || point.region,
+    surfaceTemp: point.surfaceTemp,
+    surfaceSalinity: point.surfaceSalinity,
+    timestamp: point.time,
+  });
   updateArgoFloatUI(buildMarkerFallbackData(point, "loading live ERDDAP…"), showPanel);
 
   // 2. Upgrade the panel with live (ERDDAP-first) data when it resolves.
@@ -2435,26 +2448,28 @@ export async function selectStation(id, opts = {}) {
     const shallowest = levels[0] || {};
     const maxDepth = levels.length > 0 ? levels[levels.length - 1].depth : 2000;
     
-    const lat = bData.latitude || point.lat || 0;
-    const lon = bData.longitude || point.lon || 0;
+    const lat = bData.lat ?? bData.latitude ?? point.lat ?? 0;
+    const lon = bData.lon ?? bData.longitude ?? point.lon ?? 0;
 
     floatData = {
       floatId: bData.platform_number || cleanId,
       status: point?.status || "active",
+      locationPrimary: point?.sea || point?.basin || (lon > 78 ? "Bay of Bengal" : "Arabian Sea"),
       locationFormatted: `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? "E" : "W"}`,
       lastObservation: bData.time || point?.time || "—",
       maxDepthMeters: maxDepth,
       measurements: "Temperature, Salinity",
       scientificData: {
-        surfaceTempC: shallowest.temp,
-        surfaceSalinityPSU: shallowest.salinity,
+        surfaceTempC: shallowest.temp ?? point?.surfaceTemp ?? null,
+        surfaceSalinityPSU: shallowest.salinity ?? point?.surfaceSalinity ?? null,
       },
+      coordinates: { lat, lon },
       verticalProfile: levels.map(l => ({
         depthMeters: l.depth,
         temperatureC: l.temp,
         salinityPSU: l.salinity,
         pressureDbar: l.pres,
-        densitySigmaTheta: "—" // Derived in backend or left blank
+        densitySigmaTheta: "—"
       })),
       mission: {
         cycleNumber: bData.cycle_number,
@@ -2465,6 +2480,21 @@ export async function selectStation(id, opts = {}) {
       buoyName: `Argo Float #${bData.platform_number || cleanId}`,
       source: bData.source || "ifremer-erddap"
     };
+
+    saveSelectedArgoFloat({
+      id: floatData.floatId,
+      floatId: floatData.floatId,
+      wmoId: floatData.floatId,
+      name: floatData.buoyName,
+      lat,
+      lon,
+      sea: floatData.locationPrimary,
+      surfaceTemp: floatData.scientificData.surfaceTempC,
+      surfaceSalinity: floatData.scientificData.surfaceSalinityPSU,
+      timestamp: floatData.lastObservation,
+      cycleNumber: bData.cycle_number,
+      source: floatData.source,
+    });
 
     updateArgoFloatUI(floatData, showPanel);
   } catch (err) {
@@ -2676,10 +2706,22 @@ export function startOrbitalDiveTransition(target) {
       console.log(
         `[OrbitalDive] Plunge complete. Transitioning to Ocean view...`,
       );
-      // Pass coordinates and basin to dynamically override the fallback model in Ocean view
-      const lat = point.lat || 0;
-      const lon = point.lon !== undefined ? point.lon : point.lng || 0;
-      const sea = point.basin || "Indian Ocean Basin";
+      // Persist selected float details and pass via URL params
+      const lat = point.lat ?? 0;
+      const lon = point.lon !== undefined ? point.lon : point.lng ?? 0;
+      const sea = point.sea || point.basin || point.region || (lon > 78 ? "Bay of Bengal" : "Arabian Sea");
+      saveSelectedArgoFloat({
+        id: fId,
+        floatId: point.wmoId || fId,
+        wmoId: point.wmoId || fId,
+        name: point.name || `Argo Float #${fId}`,
+        lat,
+        lon,
+        sea,
+        surfaceTemp: point.surfaceTemp,
+        surfaceSalinity: point.surfaceSalinity,
+        timestamp: point.time,
+      });
       window.location.href = `/ocean.html?id=${encodeURIComponent(fId)}&lat=${lat}&lon=${lon}&sea=${encodeURIComponent(sea)}`;
     },
   });
@@ -2697,7 +2739,8 @@ window.triggerOrbitalDiveForSelected = function () {
 
 // Transition fallback alias
 export function transitionToOcean(id) {
-  startOrbitalDiveTransition({ id });
+  const targetId = id || selectedStationId || (argoPoints.length > 0 ? argoPoints[0].id : "");
+  startOrbitalDiveTransition({ id: targetId });
 }
 window.transitionToOcean = transitionToOcean;
 
@@ -2735,7 +2778,7 @@ function onPointerMove(event) {
         <div class="tooltip-body">
           <div><strong>Float ID:</strong> <span style="color:#00f0ff; font-weight:700;">${data.id}</span> (WMO: ${data.wmoId})</div>
           <div><strong>Basin:</strong> ${data.sea || data.region}</div>
-          <div><strong>Coordinates:</strong> ${data.lat.toFixed(2)}°N, ${data.lon.toFixed(2)}°E</div>
+          <div><strong>Coordinates:</strong> ${typeof data.lat === "number" && typeof data.lon === "number" ? `${data.lat.toFixed(2)}°N, ${data.lon.toFixed(2)}°E` : "—"}</div>
           <div><strong>Surface:</strong> <span style="color:#ff9436;">${tempStr}</span> | <span style="color:#38bdf8;">${salStr}</span></div>
           <div><strong>Platform:</strong> ${data.type}</div>
           <div style="margin-top:5px; color:#00e5ff;">✦ Click to inspect station ocean data</div>

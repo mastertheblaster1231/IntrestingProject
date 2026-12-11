@@ -12,8 +12,13 @@ import { useOceanStore } from '../useOceanStore.js';
  */
 export function DepthSlider({ vertical = false, className = '' }) {
   const activeInstrument = useOceanStore((state) => state.activeInstrument);
-  const activeInstrumentId = activeInstrument?.id || 'argo-2902351';
-  const depth = useOceanStore((state) => state.instruments[activeInstrumentId]?.depth || 0);
+  const activeInstrumentId = activeInstrument?.id || '';
+  const depth = useOceanStore(
+    (state) =>
+      (activeInstrumentId && state.instruments[activeInstrumentId]?.depth) ??
+      state.activeInstrumentDepth ??
+      0
+  );
   const setActiveInstrumentDepth = useOceanStore((state) => state.setActiveInstrumentDepth);
 
   const getDepthZone = (m) => {

@@ -388,68 +388,91 @@ export class ProceduralArgoProvider extends ArgoDataProvider {
    * Smoothly interpolates temperature, salinity, oxygen, and chlorophyll
    */
   interpolateAtDepth(floatData, depthMeters) {
-    const d = Math.max(0, Math.min(4000, depthMeters));
-    const base = floatData.scientificData || {};
-    const surfaceT = base.surfaceTempC !== undefined ? base.surfaceTempC : 28.3;
-    const surfaceS = base.surfaceSalinityPSU !== undefined ? base.surfaceSalinityPSU : 34.3;
-    const surfaceO = base.dissolvedOxygenUmolKg !== undefined ? base.dissolvedOxygenUmolKg : 198;
-    const surfaceC = base.chlorophyllMgM3 !== undefined ? base.chlorophyllMgM3 : 0.42;
+    const d = Math.max(0, Math.min(4000, Number(depthMeters) || 0));
+    const base = floatData?.scientificData || {};
+    const parseSurface = (val, fallback) => {
+      if (val === undefined) return fallback;
+      if (val === null) return null;
+      const num = Number(val);
+      return Number.isFinite(num) ? num : null;
+    };
+
+    const surfaceT = parseSurface(base.surfaceTempC, 28.3);
+    const surfaceS = parseSurface(base.surfaceSalinityPSU, 34.3);
+    const surfaceO = parseSurface(base.dissolvedOxygenUmolKg, 198);
+    const surfaceC = parseSurface(base.chlorophyllMgM3, 0.42);
 
     // Physical temperature drop
-    let temp;
-    if (d <= 50) {
-      temp = surfaceT - (d / 50) * 0.3;
-    } else if (d <= 1000) {
-      const factor = Math.exp(-d / 320);
-      temp = 3.5 + (surfaceT - 3.5) * factor;
-    } else {
-      const factor = Math.exp(-(d - 1000) / 900);
-      temp = 1.8 + (3.5 - 1.8) * factor;
+    let temp = null;
+    if (surfaceT != null) {
+      if (d <= 50) {
+        temp = surfaceT - (d / 50) * 0.3;
+      } else if (d <= 1000) {
+        const factor = Math.exp(-d / 320);
+        temp = 3.5 + (surfaceT - 3.5) * factor;
+      } else {
+        const factor = Math.exp(-(d - 1000) / 900);
+        temp = 1.8 + (3.5 - 1.8) * factor;
+      }
     }
 
     // Salinity curve
-    let sal;
-    if (d <= 150) {
-      sal = surfaceS + (d / 150) * 0.55;
-    } else if (d <= 800) {
-      sal = (surfaceS + 0.55) - ((d - 150) / 650) * 0.35;
-    } else {
-      sal = 34.75 + ((d - 800) / 3200) * 0.25;
+    let sal = null;
+    if (surfaceS != null) {
+      if (d <= 150) {
+        sal = surfaceS + (d / 150) * 0.55;
+      } else if (d <= 800) {
+        sal = (surfaceS + 0.55) - ((d - 150) / 650) * 0.35;
+      } else {
+        sal = 34.75 + ((d - 800) / 3200) * 0.25;
+      }
     }
 
     // Oxygen curve (OMZ minimum ~56 at 500m)
-    let o2;
-    if (d <= 60) {
-      o2 = surfaceO;
-    } else if (d <= 500) {
-      const f = (d - 60) / 440;
-      o2 = Math.round(surfaceO - f * (surfaceO - 56));
-    } else if (d <= 1000) {
-      o2 = Math.round(56 + ((d - 500) / 500) * 32);
-    } else {
-      o2 = Math.min(150, Math.round(88 + ((d - 1000) / 3000) * 60));
+    let o2 = null;
+    if (surfaceO != null) {
+      if (d <= 60) {
+        o2 = surfaceO;
+      } else if (d <= 500) {
+        const f = (d - 60) / 440;
+        o2 = Math.round(surfaceO - f * (surfaceO - 56));
+      } else if (d <= 1000) {
+        o2 = Math.round(56 + ((d - 500) / 500) * 32);
+      } else {
+        o2 = Math.min(150, Math.round(88 + ((d - 1000) / 3000) * 60));
+      }
     }
 
     // Chlorophyll photic zone decay
-    let chl;
-    if (d <= 40) {
-      chl = surfaceC;
-    } else if (d <= 80) {
-      chl = Math.max(0, surfaceC * 1.2 * (1 - (d - 40) / 55));
-    } else if (d <= 150) {
-      chl = Math.max(0, surfaceC * 0.2 * (1 - (d - 80) / 70));
-    } else {
-      chl = 0.00;
+    let chl = null;
+    if (surfaceC != null) {
+      if (d <= 40) {
+        chl = surfaceC;
+      } else if (d <= 80) {
+        chl = Math.max(0, surfaceC * 1.2 * (1 - (d - 40) / 55));
+      } else if (d <= 150) {
+        chl = Math.max(0, surfaceC * 0.2 * (1 - (d - 80) / 70));
+      } else {
+        chl = 0.00;
+      }
     }
+
+    const roundOrNull = (val, decimals) =>
+      typeof val === "number" && Number.isFinite(val)
+        ? parseFloat(val.toFixed(decimals))
+        : null;
 
     return {
       depthMeters: d,
-      temperatureC: parseFloat(temp.toFixed(1)),
-      salinityPSU: parseFloat(sal.toFixed(1)),
-      dissolvedOxygenUmolKg: o2,
-      chlorophyllMgM3: parseFloat(chl.toFixed(2)),
+      temperatureC: roundOrNull(temp, 1),
+      salinityPSU: roundOrNull(sal, 1),
+      dissolvedOxygenUmolKg: typeof o2 === "number" && Number.isFinite(o2) ? o2 : null,
+      chlorophyllMgM3: roundOrNull(chl, 2),
       pressureDbar: Math.round(d * 1.008),
-      densitySigmaTheta: parseFloat((22.4 + (1 - temp / 30) * 3.8 + (sal - 34.0) * 0.78).toFixed(2))
+      densitySigmaTheta:
+        temp != null && sal != null && Number.isFinite(temp) && Number.isFinite(sal)
+          ? parseFloat((22.4 + (1 - temp / 30) * 3.8 + (sal - 34.0) * 0.78).toFixed(2))
+          : null,
     };
   }
 

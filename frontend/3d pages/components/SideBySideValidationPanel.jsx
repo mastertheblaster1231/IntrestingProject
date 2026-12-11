@@ -62,7 +62,10 @@ export function SideBySideValidationPanel({ onClose }) {
   // Dynamic realistic data: values realistically grow and decrease with depth and diurnal timeline
   const resolvedDepth = targetDepth ?? 15;
   const comparisonData = useMemo(() => {
-    const instId = activeInstrument?.id || 'argo-2902351';
+    const instId = activeInstrument?.id;
+    if (!instId) {
+      return { observed: {}, model: {}, delta: {}, variables: {} };
+    }
     return getInstrumentComparisonData(instId, resolvedDepth, selectedTimestamp);
   }, [activeInstrument?.id, resolvedDepth, selectedTimestamp]);
 
@@ -79,7 +82,10 @@ export function SideBySideValidationPanel({ onClose }) {
 
   const instrumentName = activeInstrument?.name || 'In-Situ Device';
   const instrumentPlatform = activeInstrument?.platform || 'Oceanographic In-Situ Sensor';
-  const instrumentCoords = `${(activeInstrument?.lat ?? 11.6).toFixed(4)}°N, ${(activeInstrument?.lon ?? 92.5).toFixed(4)}°E`;
+  const instrumentCoords =
+    activeInstrument?.lat != null && activeInstrument?.lon != null
+      ? `${activeInstrument.lat.toFixed(4)}°N, ${activeInstrument.lon.toFixed(4)}°E`
+      : '—';
   const isDepthLoading = modelComparison?.isLoading;
 
   const handleGenerateReport = async () => {
@@ -297,6 +303,7 @@ export function SideBySideValidationPanel({ onClose }) {
             {displayedVariables.map((v) => {
               const varKey = v.key;
               const obsVal = dynamicObs?.[varKey] ?? modelComparison?.observed?.[varKey];
+              const obsIsAi = Boolean(modelComparison?.aiPredicted?.observed?.[varKey]);
               const isSelected = activeVariable === varKey;
               const isMissing = obsVal == null || isNaN(obsVal);
 
@@ -308,11 +315,16 @@ export function SideBySideValidationPanel({ onClose }) {
                     ...styles.paramCard,
                     ...(isSelected ? styles.paramCardActive : {}),
                   }}
-                  title="Click to activate 3D visualization for this variable"
+                  title={obsIsAi ? (modelComparison?.aiMethod || 'AI Virtual Sensor from live T, S, depth & coords') : 'Click to activate 3D visualization for this variable'}
                 >
                   <div style={styles.paramCardHeader}>
                     <span style={styles.paramIcon}>{getVariableIcon(varKey)}</span>
                     <span style={styles.paramLabel}>{v.label}</span>
+                    {obsIsAi && (
+                      <span style={{ fontSize: '0.52rem', padding: '1px 5px', borderRadius: 4, background: 'rgba(168,85,247,0.22)', border: '1px solid rgba(192,132,252,0.5)', color: '#e9d5ff', fontWeight: 700 }}>
+                        ✨ AI Est.
+                      </span>
+                    )}
                     {isSelected && <span style={styles.active3dTag}>3D ACTIVE</span>}
                   </div>
 
@@ -361,6 +373,7 @@ export function SideBySideValidationPanel({ onClose }) {
             {displayedVariables.map((v) => {
               const varKey = v.key;
               const modelVal = dynamicModel?.[varKey] ?? modelComparison?.model?.[varKey];
+              const modIsAi = Boolean(modelComparison?.aiPredicted?.model?.[varKey]);
               const isSelected = activeVariable === varKey;
               const isMissing = modelVal == null || isNaN(modelVal);
 
@@ -372,11 +385,16 @@ export function SideBySideValidationPanel({ onClose }) {
                     ...styles.paramCard,
                     ...(isSelected ? styles.paramCardActive : {}),
                   }}
-                  title="Click to activate 3D visualization for this variable"
+                  title={modIsAi ? (modelComparison?.aiMethod || 'AI Model extension from INCOIS T, S, depth & coords') : 'Click to activate 3D visualization for this variable'}
                 >
                   <div style={styles.paramCardHeader}>
                     <span style={styles.paramIcon}>{getVariableIcon(varKey)}</span>
                     <span style={styles.paramLabel}>{v.label} (Model)</span>
+                    {modIsAi && (
+                      <span style={{ fontSize: '0.52rem', padding: '1px 5px', borderRadius: 4, background: 'rgba(168,85,247,0.22)', border: '1px solid rgba(192,132,252,0.5)', color: '#e9d5ff', fontWeight: 700 }}>
+                        ✨ AI Est.
+                      </span>
+                    )}
                     {isSelected && <span style={styles.active3dTag}>3D ACTIVE</span>}
                   </div>
 

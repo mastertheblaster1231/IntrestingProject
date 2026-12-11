@@ -35,8 +35,11 @@ export function OceanDashboard({ instruments = [] }) {
   const activeInstrument = useOceanStore((state) => state.activeInstrument);
   const activeDepth =
     useOceanStore((state) => state.activeInstrumentDepth) ?? 15;
+  const rawFloatId =
+    activeInstrument?.floatId ||
+    (activeInstrument?.id ? String(activeInstrument.id).replace(/^argo-/i, "") : null);
   const { isLive, telemetryStatus, validationData } = useOceanData(
-    activeInstrument?.id || "2902351",
+    rawFloatId,
     activeDepth,
   );
   const backendStatus =

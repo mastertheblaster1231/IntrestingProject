@@ -12,8 +12,13 @@ export function LeftPanel() {
   const modelControls = useOceanStore((state) => state.modelControls);
   const visualization = useOceanStore((state) => state.visualization);  // Instrument subscriptions with isolated coordinates
   const activeInstrument = useOceanStore((state) => state.activeInstrument);
-  const activeInstrumentId = activeInstrument?.id || 'argo-2902351';
-  const depth = useOceanStore((state) => state.instruments[activeInstrumentId]?.depth ?? state.activeInstrumentDepth ?? 0);
+  const activeInstrumentId = activeInstrument?.id || '';
+  const depth = useOceanStore(
+    (state) =>
+      (activeInstrumentId && state.instruments[activeInstrumentId]?.depth) ??
+      state.activeInstrumentDepth ??
+      0
+  );
   const transectDistance = useOceanStore(
     (state) => state.instruments['glider-slocum-04']?.transectDistance ?? state.activeInstrumentHorizontal ?? 25
   );

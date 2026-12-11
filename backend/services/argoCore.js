@@ -210,7 +210,12 @@ export function interpolateAt(levels, targetDepth, variable) {
 
   if (pts.length === 0) return null;
   if (pts.length === 1) {
-    return Math.abs(targetDepth - pts[0].depth) <= 20 ? pts[0][variable] : null;
+    return Math.abs(targetDepth - pts[0].depth) <= 25 ? pts[0][variable] : null;
+  }
+  // Surface mixed-layer rule: Argo CTD pumps switch off ~0.4-5m below the surface,
+  // so allow surface requests (0m) to read the shallowest surface-layer level (<= 25m).
+  if (targetDepth >= 0 && targetDepth < pts[0].depth && pts[0].depth <= 25) {
+    return pts[0][variable];
   }
   if (targetDepth < pts[0].depth || targetDepth > pts[pts.length - 1].depth) return null;
 

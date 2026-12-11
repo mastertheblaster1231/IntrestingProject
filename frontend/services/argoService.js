@@ -18,23 +18,13 @@
 // ─── CONSTANTS ───────────────────────────────────────────────────────────────
 
 import { apiUrl } from './api.js';
+import offlineCacheData from '../src/assets/real_argo_cache.json';
 
 /**
  * Fetch timeout in milliseconds.
  * 25 seconds for public ERDDAP (international latency, large tables).
  */
 const FETCH_TIMEOUT_MS = 60000; // public ERDDAP (was 40000)
-
-/**
- * Path to the bundled offline JSON cache.
- * Structure expected inside real_argo_cache.json:
- * {
- *   "2902351": { <ArgoProfile object — same shape as fetchLiveArgoProfile return> },
- *   "2902352": { ... },
- *   ...
- * }
- */
-const CACHE_URL = "/src/assets/real_argo_cache.json";
 
 // ─── ERDDAP ROW INDEX MAP (deprecated — dynamic columnNames lookup is now used) ─
 const COL = {
@@ -197,13 +187,9 @@ async function _fetchFromERDDAP(id) {
  */
 async function _fetchFromLocalCache(id) {
   try {
-    const cacheResponse = await fetch(CACHE_URL);
-    if (!cacheResponse.ok)
-      throw new Error(`Cache fetch HTTP ${cacheResponse.status}`);
+    const cacheData = offlineCacheData;
 
-    const cacheData = await cacheResponse.json();
-
-    if (cacheData[id]) {
+    if (cacheData && cacheData[id]) {
       console.info(`[argoService] Offline cache HIT for float #${id}`);
       return {
         ...cacheData[id],
@@ -255,26 +241,25 @@ function _toNum(v) {
  * @param {number}      depthM    Target depth in metres
  * @returns {{ temperature: number, salinity: number, depth: number }}
  */
-export function getProfileAtDepth(profile, depthM) {
-  const pts = profile?.profile;
-  if (!pts || pts.length === 0) {
-    return { depth: depthM, temperature: NaN, salinity: NaN };
-  }
+/**
+ * Linearly interpolates a single numeric field across a sorted levels array.
+ * Returns NaN if out of measured range (allows up to 25m surface/bottom tolerance).
+ */
+export function interpolateProfileField(levels, depthM, field, decimals = 3) {
+  if (!Array.isArray(levels) || levels.length === 0) return NaN;
+  const pts = levels
+    .filter((p) => typeof p?.depth === 'number' && Number.isFinite(p.depth) && typeof p[field] === 'number' && Number.isFinite(p[field]))
+    .sort((a, b) => a.depth - b.depth);
+
+  if (pts.length === 0) return NaN;
 
   const minD = pts[0].depth;
   const maxD = pts[pts.length - 1].depth;
-
-  // Beyond measured range -> return NaN to indicate unavailable
-  if (depthM < minD - 25 || depthM > maxD + 25) {
-    return { depth: depthM, temperature: NaN, salinity: NaN };
-  }
+  if (depthM < minD - 25 || depthM > maxD + 25) return NaN;
 
   const d = Math.max(minD, Math.min(maxD, depthM));
-
-  // Locate the two bracketing profile points
   let lower = pts[0];
   let upper = pts[pts.length - 1];
-
   for (let i = 0; i < pts.length - 1; i++) {
     if (pts[i].depth <= d && pts[i + 1].depth >= d) {
       lower = pts[i];
@@ -282,28 +267,20 @@ export function getProfileAtDepth(profile, depthM) {
       break;
     }
   }
+  if (lower.depth === upper.depth) return lower[field];
+  const t = (d - lower.depth) / (upper.depth - lower.depth);
+  return parseFloat((lower[field] + t * (upper[field] - lower[field])).toFixed(decimals));
+}
 
-  // Exact match — no interpolation needed
-  if (lower.depth === upper.depth) {
-    return {
-      depth: d,
-      temperature: lower.temperature,
-      salinity: lower.salinity,
-    };
+export function getProfileAtDepth(profile, depthM) {
+  const pts = profile?.profile;
+  if (!pts || pts.length === 0) {
+    return { depth: depthM, temperature: NaN, salinity: NaN };
   }
 
-  // t is the fractional position between the two bracketing levels (0 = at lower, 1 = at upper)
-  const t = (d - lower.depth) / (upper.depth - lower.depth);
-
   return {
-    depth: d,
-    temperature: parseFloat(
-      (lower.temperature + t * (upper.temperature - lower.temperature)).toFixed(
-        3,
-      ),
-    ),
-    salinity: parseFloat(
-      (lower.salinity + t * (upper.salinity - lower.salinity)).toFixed(3),
-    ),
+    depth: depthM,
+    temperature: interpolateProfileField(pts, depthM, 'temperature', 3),
+    salinity: interpolateProfileField(pts, depthM, 'salinity', 3),
   };
 }

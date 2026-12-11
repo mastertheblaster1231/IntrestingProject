@@ -15,152 +15,177 @@
 import * as THREE from 'three';
 
 // ============================================================================
-// 1. DEMO UNIFIED INSTRUMENT DATASET (Ready for future API replacements)
+// 1. DYNAMIC SELECTED ARGO STORAGE & INSTRUMENT BUILDER
 // ============================================================================
-function getInitialArgoFloat() {
-  let wmo = "2902351";
-  let lat = 11.6000;
-  let lon = 92.5000;
-  let sea = "Indian Ocean (Equatorial Basin)";
-  if (typeof window !== "undefined" && window.location?.search) {
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const idParam = params.get("id");
-      const clean = String(idParam || "").replace(/\D/g, "");
-      if (clean.length >= 5) {
-        wmo = clean;
-        const pLat = parseFloat(params.get("lat"));
-        const pLon = parseFloat(params.get("lon"));
-        if (Number.isFinite(pLat)) lat = pLat;
-        if (Number.isFinite(pLon)) lon = pLon;
-        const pSea = params.get("sea");
-        if (pSea) sea = pSea;
-        else sea = lon > 78 ? "Bay of Bengal" : "Arabian Sea";
-      }
-    } catch (_) {}
+export const SELECTED_ARGO_STORAGE_KEY = 'incois_selected_argo_float';
+
+export function saveSelectedArgoFloat(floatDetails) {
+  if (typeof window === 'undefined' || !floatDetails) return null;
+  const rawId = String(floatDetails.floatId || floatDetails.wmoId || floatDetails.id || '').replace(/^argo-/i, '').trim();
+  if (!rawId) return null;
+
+  const latNum = floatDetails.lat ?? floatDetails.geoCoordinates?.lat;
+  const lonNum = floatDetails.lon ?? floatDetails.geoCoordinates?.lon;
+  const parsedLat = latNum != null && Number.isFinite(Number(latNum)) ? Number(latNum) : null;
+  const parsedLon = lonNum != null && Number.isFinite(Number(lonNum)) ? Number(lonNum) : null;
+
+  const resolvedSea =
+    floatDetails.sea ||
+    floatDetails.basin ||
+    floatDetails.region ||
+    (parsedLon != null ? (parsedLon > 78 ? 'Bay of Bengal' : 'Arabian Sea') : 'Indian Ocean Basin');
+
+  const payload = {
+    id: `argo-${rawId}`,
+    floatId: rawId,
+    wmoId: rawId,
+    name: floatDetails.name || `Argo Float #${rawId}`,
+    lat: parsedLat,
+    lon: parsedLon,
+    sea: resolvedSea,
+    region: floatDetails.region || resolvedSea,
+    surfaceTemp: floatDetails.surfaceTemp ?? floatDetails.temp ?? floatDetails.telemetry?.temperatureC ?? null,
+    surfaceSalinity: floatDetails.surfaceSalinity ?? floatDetails.salinity ?? floatDetails.telemetry?.salinityPSU ?? null,
+    timestamp: floatDetails.timestamp || floatDetails.time || null,
+    cycleNumber: floatDetails.cycleNumber ?? floatDetails.cycle ?? floatDetails.telemetry?.cycle ?? null,
+    source: floatDetails.source || 'ifremer-erddap',
+  };
+
+  try {
+    const serialized = JSON.stringify(payload);
+    window.sessionStorage?.setItem(SELECTED_ARGO_STORAGE_KEY, serialized);
+    window.localStorage?.setItem(SELECTED_ARGO_STORAGE_KEY, serialized);
+  } catch (_) {}
+
+  return payload;
+}
+
+export function getStoredArgoFloat() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw =
+      window.sessionStorage?.getItem(SELECTED_ARGO_STORAGE_KEY) ||
+      window.localStorage?.getItem(SELECTED_ARGO_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const clean = String(parsed?.floatId || parsed?.wmoId || parsed?.id || '').replace(/\D/g, '');
+    if (!clean) return null;
+    return { ...parsed, floatId: clean, wmoId: clean, id: `argo-${clean}` };
+  } catch (_) {
+    return null;
   }
+}
+
+export function buildDynamicArgoInstrument(spec) {
+  if (!spec) return null;
+  const clean = String(spec.floatId || spec.wmoId || spec.id || '').replace(/\D/g, '');
+  if (!clean) return null;
+
+  const lat = spec.lat != null && Number.isFinite(Number(spec.lat)) ? Number(spec.lat) : null;
+  const lon = spec.lon != null && Number.isFinite(Number(spec.lon)) ? Number(spec.lon) : null;
+  const sea = spec.sea || spec.basin || spec.region || (lon != null ? (lon > 78 ? 'Bay of Bengal' : 'Arabian Sea') : 'Indian Ocean Basin');
+
   return {
-    id: `argo-${wmo}`,
-    floatId: wmo,
-    name: `Argo ${wmo}`,
-    type: "argo",
-    platform: "APEX Profiling Float",
-    position: [0, -0.2, 1.5], // Surface waterline (15m)
-    depth: 15,
-    depthMeters: 15,
-    status: "active",
-    colorTag: "orange",
-    geoCoordinates: { lat, lon, depthM: 15 },
+    id: `argo-${clean}`,
+    floatId: clean,
+    wmoId: clean,
+    name: spec.name || `Argo #${clean}`,
+    type: 'argo',
+    platform: 'APEX Profiling Float',
+    position: [0, -0.2, 1.5],
+    depth: spec.depth ?? 15,
+    depthMeters: spec.depth ?? 15,
+    lat,
+    lon,
+    temp: spec.surfaceTemp ?? spec.temp ?? null,
+    salinity: spec.surfaceSalinity ?? spec.salinity ?? null,
+    status: 'active',
+    colorTag: 'orange',
+    geoCoordinates: { lat, lon, depthM: spec.depth ?? 15 },
     sea,
-    region: sea,
+    region: spec.region || sea,
+    timestamp: spec.timestamp || null,
+    cycle: spec.cycleNumber ?? spec.cycle ?? null,
     telemetry: {
-      temperatureC: null,
-      salinityPSU: null,
+      temperatureC: spec.surfaceTemp ?? spec.temp ?? null,
+      salinityPSU: spec.surfaceSalinity ?? spec.salinity ?? null,
       dissolvedOxygen: null,
       chlorophyll: null,
       currentSpeed: null,
       currentDirection: null,
       batteryPct: 85,
-      cycle: null,
-      status: "active",
-      sourceLabel: "AWAITING FETCH",
-      sourceDetails: "Pending live GDAC query",
+      cycle: spec.cycleNumber ?? spec.cycle ?? null,
+      status: 'active',
+      sourceLabel: 'LIVE',
+      sourceDetails: 'IFREMER Argo GDAC',
     },
     modelValidation: {
-      modelName: "incois_argo_10d_VAM",
+      modelName: 'incois_argo_10d_VAM',
       deltaTempC: null,
       deltaSalPSU: null,
       obsTemp: null,
       modelTemp: null,
       obsSal: null,
       modelSal: null,
-      status: "AWAITING SYNC",
-      confidenceScore: "—",
-      biasRating: "—",
-      lastRun: "—"
-    }
+      status: 'AWAITING SYNC',
+      confidenceScore: '—',
+      biasRating: '—',
+      lastRun: '—',
+    },
   };
 }
 
-export const DEMO_INSTRUMENTS = [
-  // 1. ARGO PROFILING FLOAT (Lagrangian Drifter — dynamically populated from selected float)
-  getInitialArgoFloat(),
+export function getInitialArgoFloat() {
+  const stored = getStoredArgoFloat();
+  let wmo = null;
+  let lat = null;
+  let lon = null;
+  let sea = null;
 
-  // 2. AUTONOMOUS UNDERWATER GLIDER (Autonomous Mobile Glider)
-  {
-    id: "glider-slocum-04",
-    name: "Slocum G0-04",
-    type: "glider",
-    platform: "Teledyne Slocum G3 Glider",
-    position: [7.2, -4.5, -3.0], // Epipelagic thermocline border (190m)
-    depth: 190,
-    depthMeters: 190,
-    headingDeg: 35,
-    status: "gliding-dive",
-    colorTag: "yellow",
-    geoCoordinates: { lat: 11.7500, lon: 92.8000, depthM: 190 },
-    telemetry: {
-      temperatureC: 21.6,
-      salinityPSU: 34.85,
-      dissolvedOxygen: 172,
-      speedKnots: 0.65,
-      pitchDeg: -14,
-      missionWaypoint: "Station Hydro-Alpha",
-      batteryPct: 78,
-      status: "gliding-dive"
-    },
-    modelValidation: {
-      modelName: "MERCATOR-PSY4V3",
-      deltaTempC: -0.4,
-      deltaSalPSU: 0.15,
-      obsTemp: 21.6,
-      modelTemp: 22.0,
-      obsSal: 34.85,
-      modelSal: 34.70,
-      status: "TRANSECT VALIDATED",
-      confidenceScore: "96.7%",
-      biasRating: "MODERATE THERMOCLINE OFFSET",
-      lastRun: "03:00 UTC Assimilation"
-    }
-  },
-
-  // 3. CTD ROSETTE (Shipboard Benchmark / Calibration)
-  {
-    id: "ctd-rosette-01",
-    name: "CTD Rosette",
-    type: "ctd",
-    platform: "SBE 32 Carousel 24-Bottle",
-    position: [4.8, -28.5, 1.2], // Bathypelagic ocean cast (1200m)
-    depth: 1200,
-    depthMeters: 1200,
-    status: "lowering",
-    colorTag: "blue",
-    geoCoordinates: { lat: 11.6000, lon: 92.5000, depthM: 1200 },
-    telemetry: {
-      temperatureC: 5.4,
-      salinityPSU: 34.90,
-      dissolvedOxygen: 95,
-      wireTensionKg: 640,
-      castRateMps: 1.0,
-      activeBottlesClosed: 12,
-      vessel: "R/V Sagar Kanya",
-      status: "lowering"
-    },
-    modelValidation: {
-      modelName: "NCEP CFSv2 Hybrid",
-      deltaTempC: -0.2,
-      deltaSalPSU: 0.08,
-      obsTemp: 5.4,
-      modelTemp: 5.6,
-      obsSal: 34.90,
-      modelSal: 34.82,
-      status: "REFERENCE BENCHMARK",
-      confidenceScore: "99.5%",
-      biasRating: "GOLD STANDARD QC",
-      lastRun: "12:00 UTC Cast Sync"
-    }
+  if (typeof window !== 'undefined' && window.location?.search) {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const idParam = params.get('id');
+      const clean = String(idParam || '').replace(/\D/g, '');
+      if (clean.length >= 5) {
+        wmo = clean;
+        const pLat = parseFloat(params.get('lat'));
+        const pLon = parseFloat(params.get('lon'));
+        if (Number.isFinite(pLat)) lat = pLat;
+        if (Number.isFinite(pLon)) lon = pLon;
+        sea = params.get('sea') || null;
+      }
+    } catch (_) {}
   }
-];
+
+  if (wmo) {
+    const merged = {
+      ...(stored && stored.floatId === wmo ? stored : {}),
+      floatId: wmo,
+      wmoId: wmo,
+      lat: lat ?? (stored && stored.floatId === wmo ? stored.lat : null),
+      lon: lon ?? (stored && stored.floatId === wmo ? stored.lon : null),
+      sea: sea || (stored && stored.floatId === wmo ? stored.sea : null),
+    };
+    saveSelectedArgoFloat(merged);
+    return buildDynamicArgoInstrument(merged);
+  }
+
+  if (stored) {
+    return buildDynamicArgoInstrument(stored);
+  }
+
+  return null;
+}
+
+const _initialArgo = getInitialArgoFloat();
+export const DEMO_INSTRUMENTS = _initialArgo ? [_initialArgo] : [];
+
+export function setDynamicFleet(instrumentsList = []) {
+  const cleanList = Array.isArray(instrumentsList) ? instrumentsList.filter(Boolean) : [];
+  DEMO_INSTRUMENTS.splice(0, DEMO_INSTRUMENTS.length, ...cleanList);
+  return DEMO_INSTRUMENTS;
+}
 
 // ============================================================================
 // 2. SHARED GEOMETRY & MATERIAL SINGLETONS (Memory & WebGL Optimization)

@@ -612,7 +612,7 @@ export function ModelVsObsDeltaBadge({
               color: deltaTempC >= 0 ? '#10b981' : '#38bdf8',
             }}
           >
-            {deltaTempC >= 0 ? `+${deltaTempC.toFixed(2)}` : deltaTempC.toFixed(2)} °C
+            {typeof deltaTempC === 'number' && Number.isFinite(deltaTempC) ? (deltaTempC >= 0 ? `+${deltaTempC.toFixed(2)}` : deltaTempC.toFixed(2)) : '—'} °C
           </div>
           <div style={{ fontSize: '0.60rem', color: '#8dafcb' }}>
             Obs: {obsTemp}°C · Model: {modelTemp}°C
@@ -659,7 +659,7 @@ export function ModelVsObsDeltaBadge({
               color: deltaSalPSU >= 0 ? '#10b981' : '#38bdf8',
             }}
           >
-            {deltaSalPSU >= 0 ? `+${deltaSalPSU.toFixed(2)}` : deltaSalPSU.toFixed(2)} PSU
+            {typeof deltaSalPSU === 'number' && Number.isFinite(deltaSalPSU) ? (deltaSalPSU >= 0 ? `+${deltaSalPSU.toFixed(2)}` : deltaSalPSU.toFixed(2)) : '—'} PSU
           </div>
           <div style={{ fontSize: '0.60rem', color: '#8dafcb' }}>
             Obs: {obsSal} PSU · Model: {modelSal} PSU

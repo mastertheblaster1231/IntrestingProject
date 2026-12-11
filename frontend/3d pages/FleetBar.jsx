@@ -268,10 +268,8 @@ export function FleetBar({
               }}
             >
               {[
-                { id: 'all', label: 'All Instruments', icon: '🌐' },
-                { id: 'argo', label: 'Argo Float', icon: '🟠' },
-                { id: 'glider', label: 'Underwater Glider', icon: '🟡' },
-                { id: 'ctd', label: 'CTD Rosette', icon: '🔷' },
+                { id: 'all', label: 'All', icon: '🌐' },
+                { id: 'argo', label: 'Selected Argo Float', icon: '🟠' },
               ].map((cat) => (
                 <button
                   key={cat.id}

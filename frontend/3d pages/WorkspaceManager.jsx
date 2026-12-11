@@ -2,10 +2,10 @@ import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react'
 import { motion, useAnimation } from 'framer-motion';
 import { FleetBar } from './FleetBar.jsx';
 import { DEMO_INSTRUMENTS } from './instruments.js';
-import { useOceanStore } from './useOceanStore.js';
+import { useOceanStore, selectModelComparison } from './useOceanStore.js';
 import { SideBySideValidationPanel } from './components/SideBySideValidationPanel.jsx';
 import { useComparisonStore } from './useComparisonStore.js';
-import { getProfileAtDepth } from '../services/argoService.js';
+import { getProfileAtDepth, interpolateProfileField } from '../services/argoService.js';
 import {
   calculateDelta,
   formatVariableValue,
@@ -86,8 +86,10 @@ function formatInstrumentData(inst, oceanDepth = 15, liveTick = 0, horizontalDis
   const isGlider = inst.type === 'glider';
   const isCtd = inst.type === 'ctd';
 
-  let lat = inst.lat ?? inst.latitude ?? inst.geoCoordinates?.lat ?? 19.442;
-  let lon = inst.lon ?? inst.longitude ?? inst.geoCoordinates?.lon ?? 89.664;
+  const rawLat = inst.lat ?? inst.latitude ?? inst.geoCoordinates?.lat;
+  const rawLon = inst.lon ?? inst.longitude ?? inst.geoCoordinates?.lon;
+  let lat = rawLat != null && Number.isFinite(Number(rawLat)) ? Number(rawLat) : 19.442;
+  let lon = rawLon != null && Number.isFinite(Number(rawLon)) ? Number(rawLon) : 89.664;
 
   // ── 1. DYNAMIC DEPTH RESOLUTION ──────────────────────────────────────────
   let depth = 15;
@@ -159,33 +161,35 @@ function formatInstrumentData(inst, oceanDepth = 15, liveTick = 0, horizontalDis
 
   if (isArgo) {
     let obsAtDepth = null;
-    if (activeProfile && Array.isArray(activeProfile.profile) && activeProfile.profile.length > 0) {
+    const hasProfileLevels = Boolean(
+      activeProfile && Array.isArray(activeProfile.profile) && activeProfile.profile.length > 0
+    );
+    if (hasProfileLevels) {
       obsAtDepth = getProfileAtDepth(activeProfile, depth);
     }
 
-    if (obsAtDepth && obsAtDepth.temperature != null && obsAtDepth.salinity != null) {
-      temp = obsAtDepth.temperature;
-      salinity = obsAtDepth.salinity;
-    } else if (inst.temp != null && inst.salinity != null) {
+    if (hasProfileLevels) {
+      temp = Number.isFinite(obsAtDepth?.temperature) ? obsAtDepth.temperature : null;
+      salinity = Number.isFinite(obsAtDepth?.salinity) ? obsAtDepth.salinity : null;
+    } else if (Number.isFinite(inst.temp) && Number.isFinite(inst.salinity)) {
       temp = inst.temp;
       salinity = inst.salinity;
-    } else if (inst.telemetry?.temperatureC != null) {
+    } else if (Number.isFinite(inst.telemetry?.temperatureC)) {
       temp = inst.telemetry.temperatureC;
-      salinity = inst.telemetry.salinityPSU ?? 31.75;
+      salinity = Number.isFinite(inst.telemetry?.salinityPSU) ? inst.telemetry.salinityPSU : null;
     } else {
-      temp = 29.06;
-      salinity = 31.75;
+      temp = null;
+      salinity = null;
     }
 
     // Biogeochemical measurements only if authentic BGC payload exists
     const bgcSource = inst.bgc || activeProfile?.bgc;
     if (bgcSource?.levels && bgcSource.levels.length > 0) {
       hasBgc = true;
-      const nearestBgc = bgcSource.levels.reduce((prev, curr) =>
-        Math.abs(curr.depth - depth) < Math.abs(prev.depth - depth) ? curr : prev
-      , bgcSource.levels[0]);
-      dissolvedOxygen = nearestBgc.doxy ?? null;
-      chlorophyll = nearestBgc.chla ?? null;
+      const interpO2 = interpolateProfileField(bgcSource.levels, depth, 'doxy', 1);
+      const interpChl = interpolateProfileField(bgcSource.levels, depth, 'chla', 3);
+      dissolvedOxygen = Number.isFinite(interpO2) ? interpO2 : null;
+      chlorophyll = Number.isFinite(interpChl) ? interpChl : null;
     } else {
       dissolvedOxygen = null;
       chlorophyll = null;
@@ -275,8 +279,13 @@ function formatInstrumentData(inst, oceanDepth = 15, liveTick = 0, horizontalDis
 
   // ── 3. DERIVED HYDROGRAPHIC & DEVICE-SPECIFIC PARAMETERS ─────────────────
   const seaPressureDbar = Math.round(depth * 1.006);
-  const potentialDensity = +(28.1 + 0.8 * (salinity - 35) - 0.25 * (temp - 15) + (depth / 1000) * 0.5).toFixed(2);
-  const soundVelocity = +(1449.2 + 4.6 * temp - 0.055 * (temp ** 2) + 0.00029 * (temp ** 3) + (1.34 - 0.01 * temp) * (salinity - 35) + 0.016 * depth).toFixed(1);
+  const hasTS = typeof temp === 'number' && Number.isFinite(temp) && typeof salinity === 'number' && Number.isFinite(salinity);
+  const potentialDensity = hasTS
+    ? +(28.1 + 0.8 * (salinity - 35) - 0.25 * (temp - 15) + (depth / 1000) * 0.5).toFixed(2)
+    : null;
+  const soundVelocity = hasTS
+    ? +(1449.2 + 4.6 * temp - 0.055 * (temp ** 2) + 0.00029 * (temp ** 3) + (1.34 - 0.01 * temp) * (salinity - 35) + 0.016 * depth).toFixed(1)
+    : null;
   const o2Saturation = hasBgc && dissolvedOxygen != null ? (depth <= 50 ? 98 : (depth <= 600 ? Math.round(30 + (dissolvedOxygen / 190) * 30) : 68)) : null;
 
   const bbp700 = hasBgc ? (0.0022 * Math.exp(-depth / 220)).toFixed(4) : null;
@@ -345,8 +354,8 @@ function formatInstrumentData(inst, oceanDepth = 15, liveTick = 0, horizontalDis
   const emergencyWeight = 'ARMED / SECURED';
 
   // CTD specific
-  const tempPrimary = +(temp).toFixed(3);
-  const tempSecondary = +(temp + 0.002).toFixed(3);
+  const tempPrimary = typeof temp === 'number' && Number.isFinite(temp) ? +(temp).toFixed(3) : null;
+  const tempSecondary = typeof temp === 'number' && Number.isFinite(temp) ? +(temp + 0.002).toFixed(3) : null;
   const conductivity = +(54.2 - (depth / 1000) * 18.2).toFixed(2);
   const closedBottles = Math.min(24, Math.max(2, Math.floor(depth / 85)));
   const niskinStatus = `${closedBottles} / 24 Closed`;
@@ -455,7 +464,11 @@ function DepthProfileView({ telemetry, onBack }) {
         }))
         .filter((p) => typeof p.temp === 'number' && !isNaN(p.temp));
     }
-    return generateDepthProfileData(telemetry.temp, telemetry.salinity, maxDepthRange);
+    return generateDepthProfileData(
+      typeof telemetry.temp === 'number' && Number.isFinite(telemetry.temp) ? telemetry.temp : 28.3,
+      typeof telemetry.salinity === 'number' && Number.isFinite(telemetry.salinity) ? telemetry.salinity : 34.3,
+      maxDepthRange
+    );
   }, [telemetry.isArgo, raw, telemetry.temp, telemetry.salinity, maxDepthRange]);
 
   const modelPoints = useMemo(() => {
@@ -734,29 +747,33 @@ function DepthProfileView({ telemetry, onBack }) {
             <path d={obsPath} fill="none" stroke="#ff9436" strokeWidth="2.2" />
 
             {/* Dynamic Active Depth Indicator */}
-            <circle
-              cx={tempToX(telemetry.temp)}
-              cy={depthToY(currentDepth)}
-              r="5"
-              fill="#00f0ff"
-              stroke="#ffffff"
-              strokeWidth="1.8"
-            />
-            <text
-              x={Math.min(svgWidth - pad.right - 10, tempToX(telemetry.temp) + 8)}
-              y={depthToY(currentDepth) + 3}
-              fill="#00f0ff"
-              fontSize="8"
-              fontWeight="bold"
-              fontFamily="Space Mono"
-            >
-              {currentDepth}m ({telemetry.temp}°C)
-            </text>
+            {typeof telemetry.temp === 'number' && Number.isFinite(telemetry.temp) && (
+              <>
+                <circle
+                  cx={tempToX(telemetry.temp)}
+                  cy={depthToY(currentDepth)}
+                  r="5"
+                  fill="#00f0ff"
+                  stroke="#ffffff"
+                  strokeWidth="1.8"
+                />
+                <text
+                  x={Math.min(svgWidth - pad.right - 10, tempToX(telemetry.temp) + 8)}
+                  y={depthToY(currentDepth) + 3}
+                  fill="#00f0ff"
+                  fontSize="8"
+                  fontWeight="bold"
+                  fontFamily="Space Mono"
+                >
+                  {currentDepth}m ({telemetry.temp}°C)
+                </text>
+              </>
+            )}
           </svg>
 
           <div style={{ display: 'flex', justifyContent: 'center', gap: 16, marginTop: 6, fontSize: '0.65rem' }}>
             <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: '#ff9436' }}>
-              <span style={{ width: 12, height: 2, background: '#ff9436' }} /> In-Situ Obs ({telemetry.temp}°C)
+              <span style={{ width: 12, height: 2, background: '#ff9436' }} /> In-Situ Obs ({typeof telemetry.temp === 'number' && Number.isFinite(telemetry.temp) ? `${telemetry.temp}°C` : '—'})
             </span>
             <span style={{ display: 'flex', alignItems: 'center', gap: 5, color: '#38bdf8' }}>
               <span style={{ width: 12, height: 2, background: '#38bdf8', borderTop: '1px dashed #38bdf8' }} /> Model Fit
@@ -774,16 +791,19 @@ function DepthProfileView({ telemetry, onBack }) {
 function ModelCompareView({ telemetry, onBack }) {
   const model = telemetry.modelValidation || {
     modelName: 'INCOIS-ROMS 1/12° Assimilation',
-    deltaTempC: 0.3,
-    deltaSalPSU: -0.10,
+    deltaTempC: null,
+    deltaSalPSU: null,
     obsTemp: telemetry.temp,
-    modelTemp: +(telemetry.temp - 0.3).toFixed(2),
+    modelTemp: null,
     obsSal: telemetry.salinity,
-    modelSal: +(telemetry.salinity + 0.10).toFixed(2),
-    status: 'OPTIMAL AGREEMENT',
-    confidenceScore: '98.4%',
-    biasRating: 'LOW BIAS',
+    modelSal: null,
+    status: 'AWAITING MODEL',
+    confidenceScore: '—',
+    biasRating: '—',
   };
+
+  const hasDeltaT = typeof model.deltaTempC === 'number' && Number.isFinite(model.deltaTempC);
+  const hasDeltaS = typeof model.deltaSalPSU === 'number' && Number.isFinite(model.deltaSalPSU);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -804,24 +824,24 @@ function ModelCompareView({ telemetry, onBack }) {
       <div style={{ background: 'rgba(2, 9, 23, 0.75)', borderRadius: 10, padding: 12, border: '1px solid rgba(0, 229, 255, 0.2)', display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
           <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Temperature Delta (Obs - Model)</span>
-          <span style={{ fontSize: '0.76rem', fontWeight: 700, color: model.deltaTempC >= 0 ? '#4ade80' : '#f87171', fontFamily: 'Space Mono' }}>
-            {model.deltaTempC >= 0 ? `+${model.deltaTempC.toFixed(2)}` : model.deltaTempC.toFixed(2)} °C
+          <span style={{ fontSize: '0.76rem', fontWeight: 700, color: !hasDeltaT ? '#64748b' : model.deltaTempC >= 0 ? '#4ade80' : '#f87171', fontFamily: 'Space Mono' }}>
+            {hasDeltaT ? (model.deltaTempC >= 0 ? `+${model.deltaTempC.toFixed(2)}` : model.deltaTempC.toFixed(2)) : '—'} °C
           </span>
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: '#64748b' }}>
-          <span>Obs: {model.obsTemp}°C</span>
-          <span>Model: {model.modelTemp}°C</span>
+          <span>Obs: {model.obsTemp ?? '—'}°C</span>
+          <span>Model: {model.modelTemp ?? '—'}°C</span>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid rgba(255,255,255,0.06)', marginTop: 4 }}>
           <span style={{ fontSize: '0.72rem', color: '#94a3b8' }}>Salinity Delta (Obs - Model)</span>
-          <span style={{ fontSize: '0.76rem', fontWeight: 700, color: model.deltaSalPSU >= 0 ? '#4ade80' : '#f87171', fontFamily: 'Space Mono' }}>
-            {model.deltaSalPSU >= 0 ? `+${model.deltaSalPSU.toFixed(2)}` : model.deltaSalPSU.toFixed(2)} PSU
+          <span style={{ fontSize: '0.76rem', fontWeight: 700, color: !hasDeltaS ? '#64748b' : model.deltaSalPSU >= 0 ? '#4ade80' : '#f87171', fontFamily: 'Space Mono' }}>
+            {hasDeltaS ? (model.deltaSalPSU >= 0 ? `+${model.deltaSalPSU.toFixed(2)}` : model.deltaSalPSU.toFixed(2)) : '—'} PSU
           </span>
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: '#64748b' }}>
-          <span>Obs: {model.obsSal} PSU</span>
-          <span>Model: {model.modelSal} PSU</span>
+          <span>Obs: {model.obsSal ?? '—'} PSU</span>
+          <span>Model: {model.modelSal ?? '—'} PSU</span>
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, paddingTop: 6, borderTop: '1px dashed rgba(0,229,255,0.2)' }}>
@@ -835,71 +855,232 @@ function ModelCompareView({ telemetry, onBack }) {
   );
 }
 
+const _surfaceCurrentCache = new Map();
+
+function useSurfaceCurrent(lat, lon) {
+  const [currentVec, setCurrentVec] = useState(null);
+  const roundedLat = typeof lat === 'number' && Number.isFinite(lat) ? Number(lat.toFixed(2)) : null;
+  const roundedLon = typeof lon === 'number' && Number.isFinite(lon) ? Number(lon.toFixed(2)) : null;
+
+  useEffect(() => {
+    if (roundedLat == null || roundedLon == null) return;
+    const cacheKey = `${roundedLat},${roundedLon}`;
+    if (_surfaceCurrentCache.has(cacheKey)) {
+      setCurrentVec(_surfaceCurrentCache.get(cacheKey));
+      return;
+    }
+
+    const controller = new AbortController();
+    const url = `/api/currents?lat_min=${(roundedLat - 0.5).toFixed(2)}&lat_max=${(roundedLat + 0.5).toFixed(2)}&lon_min=${(roundedLon - 0.5).toFixed(2)}&lon_max=${(roundedLon + 0.5).toFixed(2)}&stride=1`;
+
+    fetch(url, { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!json?.vectors?.length) return;
+        let closest = json.vectors[0];
+        let minDist = (closest.lat - roundedLat) ** 2 + (closest.lon - roundedLon) ** 2;
+        for (let i = 1; i < json.vectors.length; i++) {
+          const pt = json.vectors[i];
+          const d = (pt.lat - roundedLat) ** 2 + (pt.lon - roundedLon) ** 2;
+          if (d < minDist) {
+            minDist = d;
+            closest = pt;
+          }
+        }
+        const entry = {
+          speed: closest.speed,
+          direction_deg: closest.direction_deg,
+          time: json.time,
+          source: json.source,
+        };
+        _surfaceCurrentCache.set(cacheKey, entry);
+        setCurrentVec(entry);
+      })
+      .catch(() => {});
+
+    return () => controller.abort();
+  }, [roundedLat, roundedLon]);
+
+  return currentVec;
+}
+
+function AiEstBadge({ isAi, tooltip }) {
+  if (!isAi) return null;
+  return (
+    <span
+      title={tooltip || 'AI-estimated via physics-informed CANYON-style model from live T, S, depth & coordinates'}
+      style={{
+        fontSize: '0.5rem',
+        padding: '0px 4px',
+        borderRadius: 3,
+        background: 'rgba(168, 85, 247, 0.22)',
+        border: '1px solid rgba(192, 132, 252, 0.55)',
+        color: '#e9d5ff',
+        fontWeight: 700,
+        letterSpacing: '0.2px',
+        marginRight: 3,
+        verticalAlign: 'middle',
+        cursor: 'help',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      ✨ AI
+    </span>
+  );
+}
+
 /**
  * ModelVsObsTopSection
  * --------------------
  * High-priority validation card placed at the very TOP of every instrument card.
- * Compares real-time in-situ telemetry against 4D INCOIS-ROMS numerical model
+ * Compares real-time in-situ telemetry against 4D INCOIS numerical model
  * dynamically aligned with the instrument's exact dive depth.
  */
-function ModelVsObsTopSection({ telemetry }) {
+function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
   const activeVariable = useOceanStore((state) => state.activeVariable);
   const setActiveVariable = useOceanStore((state) => state.setActiveVariable);
-  
+  const modelComparison = useOceanStore(selectModelComparison);
+
   const [backendData, setBackendData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [selectedDate, setSelectedDate] = useState('');
 
+  const telemetryId = telemetry?.id;
+  const telemetryDepth = telemetry?.depth;
+
   useEffect(() => {
-    if (!telemetry || !telemetry.id) return;
-    
-    setLoading(true);
-    const platformMatch = telemetry.id.match(/\d+/);
-    const platformNumber = platformMatch ? platformMatch[0] : '2902351';
-    
-    const timeParam = selectedDate ? `&time=${encodeURIComponent(selectedDate)}` : '';
-    const depth = telemetry.depth ?? 15;
-    const url = `/api/validation?platform_number=${platformNumber}&depth=${depth}${timeParam}`;
-    
-    fetch(url)
-      .then(res => res.json())
-      .then(json => {
-        if (json.variables) {
-          setBackendData(json);
-        }
-      })
-      .catch(err => console.error("Failed to fetch backend validation:", err))
-      .finally(() => setLoading(false));
-  }, [telemetry, selectedDate]);
+    if (!telemetryId) return;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      setLoading(true);
+      const platformMatch = String(telemetryId).match(/\d+/);
+      if (!platformMatch) return;
+      const platformNumber = platformMatch[0];
+
+      const timeParam = selectedDate ? `&time=${encodeURIComponent(selectedDate)}` : '';
+      const depthVal = telemetryDepth ?? 15;
+      const url = `/api/validation?platform_number=${platformNumber}&depth=${depthVal}${timeParam}`;
+
+      fetch(url, { signal: controller.signal })
+        .then((res) => res.json())
+        .then((json) => {
+          if (json.variables) {
+            setBackendData(json);
+          }
+        })
+        .catch((err) => {
+          if (err.name !== 'AbortError') {
+            console.error('Failed to fetch backend validation:', err);
+          }
+        })
+        .finally(() => setLoading(false));
+    }, 120);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [telemetryId, telemetryDepth, selectedDate]);
 
   if (!telemetry) return null;
 
   const depth = telemetry.depth ?? 15;
+  const backendMatchesDepth = backendData?.depth_level === `${depth}m`;
+  const storeMatchesDepth = modelComparison?.targetDepth === depth;
+
   const tempRow = backendData?.variables?.find((v) => v.key === 'temp');
   const psalRow = backendData?.variables?.find((v) => v.key === 'psal');
   const doxyRow = backendData?.variables?.find((v) => v.key === 'doxy');
+  const currRow = backendData?.variables?.find((v) => v.key === 'curr');
   const chlaRow = backendData?.variables?.find((v) => v.key === 'chla');
 
-  const obsTemp = tempRow?.observed ?? (telemetry.temp != null && !isNaN(telemetry.temp) ? telemetry.temp : null);
-  const modelTemp = tempRow?.model ?? null;
-  const deltaTemp = tempRow?.delta ?? ((obsTemp != null && modelTemp != null) ? +(obsTemp - modelTemp).toFixed(2) : null);
-  
-  const obsSal = psalRow?.observed ?? (telemetry.salinity != null && !isNaN(telemetry.salinity) ? telemetry.salinity : null);
-  const modelSal = psalRow?.model ?? null;
-  const deltaSal = psalRow?.delta ?? ((obsSal != null && modelSal != null) ? +(obsSal - modelSal).toFixed(2) : null);
+  const finiteOrNull = (val) => (typeof val === 'number' && Number.isFinite(val) ? val : null);
 
-  const obsO2 = doxyRow?.observed ?? null;
-  const modelO2 = doxyRow?.model ?? null;
-  const deltaO2 = doxyRow?.delta ?? null;
+  // Instant 60fps observation from active profile when loaded, with matched-depth backend fallback
+  const obsTemp =
+    finiteOrNull(telemetry.temp) ??
+    (backendMatchesDepth ? finiteOrNull(tempRow?.observed) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.observed?.temperature) : null);
+  // Strict depth match prevents stale 15m model values showing next to 450m observations
+  const modelTemp =
+    (backendMatchesDepth ? finiteOrNull(tempRow?.model) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.temperature) : null);
+  const deltaTemp =
+    obsTemp != null && modelTemp != null ? +(obsTemp - modelTemp).toFixed(2) : null;
 
-  const obsSpeed = null; // Argo floats do not measure currents
-  const modelSpeed = null;
-  const deltaSpeed = null;
+  const obsSal =
+    finiteOrNull(telemetry.salinity) ??
+    (backendMatchesDepth ? finiteOrNull(psalRow?.observed) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.observed?.salinity) : null);
+  const modelSal =
+    (backendMatchesDepth ? finiteOrNull(psalRow?.model) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.salinity) : null);
+  const deltaSal =
+    obsSal != null && modelSal != null ? +(obsSal - modelSal).toFixed(2) : null;
 
-  const obsChl = chlaRow?.observed ?? null;
-  const modelChl = chlaRow?.model ?? null;
-  const deltaChl = chlaRow?.delta ?? null;
-  const hasChl = obsChl != null || modelChl != null;
+  const obsO2 =
+    finiteOrNull(telemetry.dissolvedOxygen) ??
+    (backendMatchesDepth ? finiteOrNull(doxyRow?.observed) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.observed?.dissolvedOxygen) : null);
+  const modelO2 =
+    (backendMatchesDepth ? finiteOrNull(doxyRow?.model) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.dissolvedOxygen) : null);
+  const deltaO2 = obsO2 != null && modelO2 != null ? +(obsO2 - modelO2).toFixed(1) : null;
+  const obsO2IsAi =
+    telemetry.dissolvedOxygen == null &&
+    ((backendMatchesDepth && Boolean(doxyRow?.observed_is_predicted)) ||
+      (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.observed?.dissolvedOxygen)));
+  const modO2IsAi =
+    (backendMatchesDepth && Boolean(doxyRow?.model_is_predicted)) ||
+    (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.dissolvedOxygen));
+  const hasO2 = obsO2 != null || modelO2 != null || telemetry.hasBgc;
+
+  const obsSpeed =
+    finiteOrNull(telemetry.currentSpeed) ??
+    (backendMatchesDepth ? finiteOrNull(currRow?.observed) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.observed?.currentSpeed) : null);
+  const modelSpeed =
+    (backendMatchesDepth ? finiteOrNull(currRow?.model) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.currentSpeed) : null) ??
+    (depth <= 5 ? finiteOrNull(surfaceCurrent?.speed) : null);
+  const deltaSpeed = obsSpeed != null && modelSpeed != null ? +(obsSpeed - modelSpeed).toFixed(2) : null;
+  const obsSpeedIsAi =
+    telemetry.currentSpeed == null &&
+    obsSpeed != null &&
+    (backendMatchesDepth ? Boolean(currRow?.observed_is_predicted ?? true) : true);
+  const modSpeedIsAi =
+    modelSpeed != null &&
+    ((backendMatchesDepth && Boolean(currRow?.model_is_predicted)) ||
+      (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.currentSpeed)));
+
+  const obsChl =
+    finiteOrNull(telemetry.chlorophyll) ??
+    (backendMatchesDepth ? finiteOrNull(chlaRow?.observed) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.observed?.chlorophyll) : null);
+  const modelChl =
+    (backendMatchesDepth ? finiteOrNull(chlaRow?.model) : null) ??
+    (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.chlorophyll) : null);
+  const deltaChl = obsChl != null && modelChl != null ? +(obsChl - modelChl).toFixed(2) : null;
+  const obsChlIsAi =
+    telemetry.chlorophyll == null &&
+    ((backendMatchesDepth && Boolean(chlaRow?.observed_is_predicted)) ||
+      (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.observed?.chlorophyll)));
+  const modChlIsAi =
+    (backendMatchesDepth && Boolean(chlaRow?.model_is_predicted)) ||
+    (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.chlorophyll));
+  const hasChl = obsChl != null || modelChl != null || telemetry.hasBgc;
+
+  const anyAiUsed = obsO2IsAi || modO2IsAi || obsSpeedIsAi || modSpeedIsAi || obsChlIsAi || modChlIsAi;
+  const bgcAiTip =
+    doxyRow?.prediction_method ||
+    chlaRow?.prediction_method ||
+    modelComparison?.aiMethod ||
+    `AI Virtual Sensor (CANYON-style Weiss O₂ + OMZ/DCM from live T, S, Depth=${depth}m)`;
+  const speedAiTip =
+    currRow?.prediction_method ||
+    modelComparison?.aiCurrentMethod ||
+    `AI Geostrophic + Baroclinic Vertical Shear at Depth=${depth}m`;
 
   return (
     <div
@@ -1008,7 +1189,9 @@ function ModelVsObsTopSection({ telemetry }) {
               Model vs Observation
             </div>
             <div style={{ fontSize: '0.62rem', color: '#94a3b8' }}>
-              INCOIS-ROMS 1/12° @ Depth: <strong style={{ color: '#f8fafc' }}>{depth}m</strong>
+              {backendData?.model?.source
+                ? backendData.model.source.replace('incois-erddap-griddap:', 'INCOIS ')
+                : 'INCOIS VAM 3D'} @ Depth: <strong style={{ color: '#f8fafc' }}>{depth}m</strong>
             </div>
           </div>
         </div>
@@ -1051,7 +1234,7 @@ function ModelVsObsTopSection({ telemetry }) {
           <span>Variable</span>
           <span style={{ textAlign: 'center' }}>View</span>
           <span style={{ textAlign: 'right', color: '#ff9436' }}>Observed</span>
-          <span style={{ textAlign: 'right', color: '#38bdf8' }}>ROMS NetCDF</span>
+          <span style={{ textAlign: 'right', color: '#38bdf8' }}>INCOIS Model</span>
           <span style={{ textAlign: 'right', color: '#00f0ff' }}>Delta (Δ)</span>
         </div>
 
@@ -1079,20 +1262,20 @@ function ModelVsObsTopSection({ telemetry }) {
             />
           </span>
           <span style={{ textAlign: 'right', color: '#ff9436', fontFamily: 'Space Mono', fontWeight: 600 }}>
-            {obsTemp != null ? `${obsTemp.toFixed(1)}°C` : '—'}
+            {typeof obsTemp === 'number' && Number.isFinite(obsTemp) ? `${obsTemp.toFixed(1)}°C` : '—'}
           </span>
           <span style={{ textAlign: 'right', color: '#38bdf8', fontFamily: 'Space Mono' }}>
-            {modelTemp != null ? `${modelTemp.toFixed(1)}°C` : '—'}
+            {typeof modelTemp === 'number' && Number.isFinite(modelTemp) ? `${modelTemp.toFixed(1)}°C` : loading ? '…' : '—'}
           </span>
           <span
             style={{
               textAlign: 'right',
               fontFamily: 'Space Mono',
               fontWeight: 700,
-              color: deltaTemp == null ? '#64748b' : Math.abs(deltaTemp) <= 0.4 ? '#4ade80' : '#fbbf24',
+              color: !(typeof deltaTemp === 'number' && Number.isFinite(deltaTemp)) ? '#64748b' : Math.abs(deltaTemp) <= 0.4 ? '#4ade80' : '#fbbf24',
             }}
           >
-            {deltaTemp != null ? (deltaTemp >= 0 ? `+${deltaTemp.toFixed(1)}°` : `${deltaTemp.toFixed(1)}°`) : '—'}
+            {typeof deltaTemp === 'number' && Number.isFinite(deltaTemp) ? (deltaTemp >= 0 ? `+${deltaTemp.toFixed(1)}°` : `${deltaTemp.toFixed(1)}°`) : '—'}
           </span>
         </div>
 
@@ -1119,20 +1302,20 @@ function ModelVsObsTopSection({ telemetry }) {
             />
           </span>
           <span style={{ textAlign: 'right', color: '#ff9436', fontFamily: 'Space Mono', fontWeight: 600 }}>
-            {obsSal != null ? obsSal.toFixed(2) : '—'}
+            {typeof obsSal === 'number' && Number.isFinite(obsSal) ? obsSal.toFixed(2) : '—'}
           </span>
           <span style={{ textAlign: 'right', color: '#38bdf8', fontFamily: 'Space Mono' }}>
-            {modelSal != null ? modelSal.toFixed(2) : '—'}
+            {typeof modelSal === 'number' && Number.isFinite(modelSal) ? modelSal.toFixed(2) : loading ? '…' : '—'}
           </span>
           <span
             style={{
               textAlign: 'right',
               fontFamily: 'Space Mono',
               fontWeight: 700,
-              color: deltaSal == null ? '#64748b' : Math.abs(deltaSal) <= 0.15 ? '#4ade80' : '#fbbf24',
+              color: !(typeof deltaSal === 'number' && Number.isFinite(deltaSal)) ? '#64748b' : Math.abs(deltaSal) <= 0.15 ? '#4ade80' : '#fbbf24',
             }}
           >
-            {deltaSal != null ? (deltaSal >= 0 ? `+${deltaSal.toFixed(2)}` : deltaSal.toFixed(2)) : '—'}
+            {typeof deltaSal === 'number' && Number.isFinite(deltaSal) ? (deltaSal >= 0 ? `+${deltaSal.toFixed(2)}` : deltaSal.toFixed(2)) : '—'}
           </span>
         </div>
 
@@ -1157,24 +1340,42 @@ function ModelVsObsTopSection({ telemetry }) {
               checked={activeVariable === 'dissolvedOxygen'} 
               onChange={() => setActiveVariable(activeVariable === 'dissolvedOxygen' ? 'all' : 'dissolvedOxygen')} 
               style={{ cursor: 'pointer' }}
+              disabled={!hasO2}
             />
           </span>
-          <span style={{ textAlign: 'right', color: '#ff9436', fontFamily: 'Space Mono', fontWeight: 600 }}>
-            {obsO2 != null ? obsO2.toFixed(1) : '—'}
-          </span>
-          <span style={{ textAlign: 'right', color: '#38bdf8', fontFamily: 'Space Mono' }}>
-            {modelO2 != null ? modelO2.toFixed(1) : '—'}
-          </span>
-          <span
-            style={{
-              textAlign: 'right',
-              fontFamily: 'Space Mono',
-              fontWeight: 700,
-              color: deltaO2 == null ? '#64748b' : Math.abs(deltaO2) <= 12 ? '#4ade80' : '#fbbf24',
-            }}
-          >
-            {deltaO2 != null ? (deltaO2 >= 0 ? `+${deltaO2.toFixed(1)}` : deltaO2.toFixed(1)) : '—'}
-          </span>
+          {hasO2 ? (
+            <>
+              <span style={{ textAlign: 'right', color: obsO2IsAi ? '#d8b4fe' : '#ff9436', fontFamily: 'Space Mono', fontWeight: 600 }} title={obsO2IsAi ? bgcAiTip : 'Measured BGC-Argo DOXY'}>
+                <AiEstBadge isAi={obsO2IsAi} tooltip={bgcAiTip} />
+                {typeof obsO2 === 'number' && Number.isFinite(obsO2) ? obsO2.toFixed(1) : '—'}
+              </span>
+              <span style={{ textAlign: 'right', color: modO2IsAi ? '#a5f3fc' : '#38bdf8', fontFamily: 'Space Mono' }} title={modO2IsAi ? bgcAiTip : 'Model O₂'}>
+                {typeof modelO2 === 'number' && Number.isFinite(modelO2) ? modelO2.toFixed(1) : loading ? '…' : '—'}
+              </span>
+              <span
+                style={{
+                  textAlign: 'right',
+                  fontFamily: 'Space Mono',
+                  fontWeight: 700,
+                  color: !(typeof deltaO2 === 'number' && Number.isFinite(deltaO2)) ? '#64748b' : Math.abs(deltaO2) <= 12 ? '#4ade80' : '#fbbf24',
+                }}
+              >
+                {typeof deltaO2 === 'number' && Number.isFinite(deltaO2) ? (deltaO2 >= 0 ? `+${deltaO2.toFixed(1)}` : deltaO2.toFixed(1)) : '—'}
+              </span>
+            </>
+          ) : (
+            <span
+              style={{
+                gridColumn: 'span 3',
+                textAlign: 'right',
+                fontSize: '0.62rem',
+                color: '#64748b',
+                fontStyle: 'italic',
+              }}
+            >
+              {loading ? 'Computing AI estimate…' : 'Unavailable'}
+            </span>
+          )}
         </div>
 
         {/* Row 4: Current Speed */}
@@ -1199,20 +1400,23 @@ function ModelVsObsTopSection({ telemetry }) {
               style={{ cursor: 'pointer' }}
             />
           </span>
-          <span style={{ textAlign: 'right', color: '#64748b', fontFamily: 'Space Mono' }}>
-            —
+          <span style={{ textAlign: 'right', color: obsSpeed != null ? (obsSpeedIsAi ? '#d8b4fe' : '#ff9436') : '#64748b', fontFamily: 'Space Mono', fontWeight: obsSpeed != null ? 600 : 400 }} title={obsSpeedIsAi ? speedAiTip : 'In-situ speed'}>
+            <AiEstBadge isAi={obsSpeedIsAi} tooltip={speedAiTip} />
+            {obsSpeed != null ? `${obsSpeed.toFixed(2)}` : loading ? '…' : '—'}
           </span>
-          <span style={{ textAlign: 'right', color: '#64748b', fontFamily: 'Space Mono' }}>
-            —
+          <span style={{ textAlign: 'right', color: modelSpeed != null ? '#38bdf8' : '#64748b', fontFamily: 'Space Mono' }} title={modSpeedIsAi ? speedAiTip : 'NOAA CoastWatch Surface Geostrophic'}>
+            {modelSpeed != null ? `${modelSpeed.toFixed(2)} m/s` : loading ? '…' : '—'}
           </span>
           <span
             style={{
               textAlign: 'right',
               fontFamily: 'Space Mono',
-              color: '#64748b',
+              fontWeight: 700,
+              color: deltaSpeed != null ? (Math.abs(deltaSpeed) <= 0.1 ? '#4ade80' : '#fbbf24') : '#64748b',
+              fontSize: deltaSpeed == null && modelSpeed != null ? '0.58rem' : '0.68rem',
             }}
           >
-            —
+            {deltaSpeed != null ? (deltaSpeed >= 0 ? `+${deltaSpeed.toFixed(2)}` : deltaSpeed.toFixed(2)) : (modelSpeed != null ? 'Sfc NOAA' : '—')}
           </span>
         </div>
 
@@ -1242,21 +1446,22 @@ function ModelVsObsTopSection({ telemetry }) {
           </span>
           {hasChl ? (
             <>
-              <span style={{ textAlign: 'right', color: '#ff9436', fontFamily: 'Space Mono', fontWeight: 600 }}>
-                {obsChl != null ? obsChl.toFixed(2) : '—'}
+              <span style={{ textAlign: 'right', color: obsChlIsAi ? '#d8b4fe' : '#ff9436', fontFamily: 'Space Mono', fontWeight: 600 }} title={obsChlIsAi ? bgcAiTip : 'Measured BGC-Argo CHLA'}>
+                <AiEstBadge isAi={obsChlIsAi} tooltip={bgcAiTip} />
+                {typeof obsChl === 'number' && Number.isFinite(obsChl) ? obsChl.toFixed(2) : '—'}
               </span>
-              <span style={{ textAlign: 'right', color: '#38bdf8', fontFamily: 'Space Mono' }}>
-                {modelChl != null ? modelChl.toFixed(2) : '—'}
+              <span style={{ textAlign: 'right', color: '#38bdf8', fontFamily: 'Space Mono' }} title={modChlIsAi ? bgcAiTip : 'Model Chl-a'}>
+                {typeof modelChl === 'number' && Number.isFinite(modelChl) ? modelChl.toFixed(2) : loading ? '…' : '—'}
               </span>
               <span
                 style={{
                   textAlign: 'right',
                   fontFamily: 'Space Mono',
                   fontWeight: 700,
-                  color: deltaChl == null ? '#64748b' : Math.abs(deltaChl) <= 0.1 ? '#4ade80' : '#fbbf24',
+                  color: !(typeof deltaChl === 'number' && Number.isFinite(deltaChl)) ? '#64748b' : Math.abs(deltaChl) <= 0.1 ? '#4ade80' : '#fbbf24',
                 }}
               >
-                {deltaChl != null ? (deltaChl >= 0 ? `+${deltaChl.toFixed(2)}` : deltaChl.toFixed(2)) : '—'}
+                {typeof deltaChl === 'number' && Number.isFinite(deltaChl) ? (deltaChl >= 0 ? `+${deltaChl.toFixed(2)}` : deltaChl.toFixed(2)) : '—'}
               </span>
             </>
           ) : (
@@ -1269,14 +1474,14 @@ function ModelVsObsTopSection({ telemetry }) {
                 fontStyle: 'italic',
               }}
             >
-              {depth > 120 ? 'Aphotic depth (>100m) — No Chl-a' : 'Sensor not equipped (Core Argo)'}
+              {loading ? 'Computing AI estimate…' : 'Unavailable'}
             </span>
           )}
         </div>
       </div>
 
-      {/* BGC Optics & Float Mechanics Strip (FastAPI /api/argo/depth-slice) */}
-      {backendData && (backendData.density != null || backendData.soundSpeed != null || backendData.bladder != null) && (
+      {/* BGC Optics & Float Mechanics Strip */}
+      {(backendData?.ai_diagnostics || backendData?.density != null) && (
         <div
           style={{
             marginTop: 6,
@@ -1292,21 +1497,33 @@ function ModelVsObsTopSection({ telemetry }) {
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8' }}>
-            <span>🌊 UNESCO Density: <strong style={{ color: '#38bdf8' }}>{backendData.density ?? '--'} kg/m³</strong></span>
-            <span>🔊 Sound Speed: <strong style={{ color: '#38bdf8' }}>{backendData.soundSpeed ?? '--'} m/s</strong></span>
+            <span>🌊 Density: <strong style={{ color: '#38bdf8' }}>{backendData.ai_diagnostics?.density_kg_m3 ?? backendData.density ?? '--'} kg/m³</strong></span>
+            <span>🔊 Sound: <strong style={{ color: '#38bdf8' }}>{backendData.ai_diagnostics?.sound_speed_m_s ?? backendData.soundSpeed ?? '--'} m/s</strong></span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8' }}>
-            <span>☀️ PAR: <strong style={{ color: '#fbbf24' }}>{backendData.par ?? '--'} μmol/m²·s</strong></span>
-            <span>🌿 CDOM: <strong style={{ color: '#a78bfa' }}>{backendData.cdom ?? '--'} ppb</strong></span>
+            <span>☀️ PAR: <strong style={{ color: '#fbbf24' }}>{backendData.ai_diagnostics?.par_umol_m2_s ?? backendData.par ?? '--'} μmol/m²·s</strong></span>
+            <span>🌿 CDOM: <strong style={{ color: '#a78bfa' }}>{backendData.ai_diagnostics?.cdom_ppb ?? backendData.cdom ?? '--'} ppb</strong></span>
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8' }}>
-            <span>🎈 Bladder: <strong style={{ color: '#4ade80' }}>{backendData.bladder ?? '--'} cc</strong></span>
-            <span>🧲 Vacuum: <strong style={{ color: '#4ade80' }}>{backendData.vacuum ?? '--'} inHg</strong></span>
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8' }}>
-            <span>⚡ Phase: <strong style={{ color: '#4ade80' }}>{backendData.divePhase ?? '--'}</strong></span>
-            <span>📡 Link: <strong style={{ color: '#4ade80' }}>{backendData.linkMode ?? '--'}</strong></span>
-          </div>
+        </div>
+      )}
+
+      {anyAiUsed && (
+        <div
+          style={{
+            marginTop: 6,
+            padding: '4px 6px',
+            borderRadius: 5,
+            background: 'rgba(168, 85, 247, 0.08)',
+            border: '1px solid rgba(192, 132, 252, 0.25)',
+            fontSize: '0.56rem',
+            color: '#ddd6fe',
+            lineHeight: 1.35,
+          }}
+        >
+          <strong>✨ AI Virtual Sensor:</strong>{' '}
+          {backendData?.ai_diagnostics?.nearest_bgc_anchor
+            ? `Predicted from live CTD (T, S, ${depth}m, coords) + BGC-Argo ref #${backendData.ai_diagnostics.nearest_bgc_anchor.platformNumber} (${backendData.ai_diagnostics.nearest_bgc_anchor.distanceKm} km).`
+            : `Predicted from live CTD (T, S, ${depth}m, coords) via Weiss O₂ & baroclinic shear physics.`}
         </div>
       )}
 
@@ -1326,7 +1543,7 @@ function ModelVsObsTopSection({ telemetry }) {
           ● Validated (QC Passed)
         </span>
         <span style={{ color: '#00e5ff', fontFamily: 'Space Mono' }}>
-          Residual Bias: {Math.abs(deltaTemp) <= 0.4 ? 'Optimal Match' : 'Moderate'}
+          Residual Bias: {typeof deltaTemp === 'number' && Number.isFinite(deltaTemp) ? (Math.abs(deltaTemp) <= 0.4 ? 'Optimal Match' : 'Moderate') : 'Model Unavailable'}
         </span>
       </div>
     </div>
@@ -1344,6 +1561,7 @@ function TelemetryCardBody({
   onRefresh,
   onClose,
 }) {
+  const surfaceCurrent = useSurfaceCurrent(telemetry?.lat, telemetry?.lon);
   return (
     <>
       {isRefreshing && (
@@ -1374,7 +1592,7 @@ function TelemetryCardBody({
         /* EXACT TELEMETRY CARD MATCHING IMAGE 2 WITH DEDICATED SCROLLBAR */
         <div className="fleet-dock-subcard-scroll">
           {/* Model vs Observation Section for EVERY Instrument at the Top */}
-          <ModelVsObsTopSection telemetry={telemetry} />
+          <ModelVsObsTopSection telemetry={telemetry} surfaceCurrent={surfaceCurrent} />
 
           {/* Quick Actions Bar */}
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10, gap: 6 }}>
@@ -1426,7 +1644,9 @@ function TelemetryCardBody({
             <div className="telemetry-row">
               <span className="telemetry-row__label">Coordinates</span>
               <span className="telemetry-row__value telemetry-row__value--cyan">
-                {telemetry.lat.toFixed(4)}°N, {telemetry.lon.toFixed(4)}°E
+                {typeof telemetry.lat === 'number' && Number.isFinite(telemetry.lat) && typeof telemetry.lon === 'number' && Number.isFinite(telemetry.lon)
+                  ? `${telemetry.lat.toFixed(4)}°N, ${telemetry.lon.toFixed(4)}°E`
+                  : '—'}
               </span>
             </div>
             {telemetry.isGlider && (
@@ -1495,13 +1715,13 @@ function TelemetryCardBody({
                   fontFamily: 'Space Mono',
                 }}
               >
-                {typeof telemetry.temp === 'number' ? `${telemetry.temp.toFixed(2)} °C` : telemetry.temp}
+                {typeof telemetry.temp === 'number' && Number.isFinite(telemetry.temp) ? `${telemetry.temp.toFixed(2)} °C` : '—'}
               </span>
             </div>
             <div className="telemetry-row">
               <span className="telemetry-row__label">Salinity</span>
               <span className="telemetry-row__value" style={{ fontFamily: 'Space Mono' }}>
-                {typeof telemetry.salinity === 'number' ? `${telemetry.salinity.toFixed(2)} PSU` : telemetry.salinity}
+                {typeof telemetry.salinity === 'number' && Number.isFinite(telemetry.salinity) ? `${telemetry.salinity.toFixed(2)} PSU` : '—'}
               </span>
             </div>
             <div className="telemetry-row">
@@ -1513,7 +1733,7 @@ function TelemetryCardBody({
             <div className="telemetry-row">
               <span className="telemetry-row__label">Chlorophyll-a</span>
               <span className="telemetry-row__value telemetry-row__value--amber" style={{ fontFamily: 'Space Mono' }}>
-                {telemetry.chlorophyll != null ? `${typeof telemetry.chlorophyll === 'number' ? telemetry.chlorophyll.toFixed(2) : telemetry.chlorophyll} mg/m³ ${telemetry.depth >= 30 && telemetry.depth <= 75 ? '(DCM Peak)' : ''}` : '— (Sensor not equipped / Core Argo)'}
+                {telemetry.chlorophyll != null ? `${typeof telemetry.chlorophyll === 'number' && Number.isFinite(telemetry.chlorophyll) ? telemetry.chlorophyll.toFixed(2) : telemetry.chlorophyll} mg/m³ ${telemetry.depth >= 30 && telemetry.depth <= 75 ? '(DCM Peak)' : ''}` : '— (Sensor not equipped / Core Argo)'}
               </span>
             </div>
           </div>
@@ -1524,13 +1744,20 @@ function TelemetryCardBody({
             <div className="telemetry-row">
               <span className="telemetry-row__label">Speed</span>
               <span className="telemetry-row__value">
-                {telemetry.currentSpeed != null ? `${telemetry.currentSpeed} m/s` : '— (Lagrangian Drift)'}
+                {telemetry.currentSpeed != null
+                  ? `${telemetry.currentSpeed} m/s`
+                  : surfaceCurrent?.speed != null
+                    ? `${surfaceCurrent.speed.toFixed(2)} m/s (NOAA Sfc)`
+                    : '— (Lagrangian Drift)'}
               </span>
             </div>
             <div className="telemetry-row">
               <span className="telemetry-row__label">Direction</span>
               <span className="telemetry-row__value">
-                {telemetry.currentDirection || '— (Lagrangian Drift)'}
+                {telemetry.currentDirection ||
+                  (surfaceCurrent?.direction_deg != null
+                    ? `${Math.round(surfaceCurrent.direction_deg)}° (NOAA Sfc)`
+                    : '— (Lagrangian Drift)')}
               </span>
             </div>
           </div>
@@ -1547,11 +1774,11 @@ function TelemetryCardBody({
               </div>
               <div className="telemetry-row">
                 <span className="telemetry-row__label">Potential Density (σθ)</span>
-                <span className="telemetry-row__value">{telemetry.potentialDensity} kg/m³</span>
+                <span className="telemetry-row__value">{telemetry.potentialDensity != null ? `${telemetry.potentialDensity} kg/m³` : '—'}</span>
               </div>
               <div className="telemetry-row">
                 <span className="telemetry-row__label">Sound Velocity</span>
-                <span className="telemetry-row__value">{telemetry.soundVelocity} m/s</span>
+                <span className="telemetry-row__value">{telemetry.soundVelocity != null ? `${telemetry.soundVelocity} m/s` : '—'}</span>
               </div>
               {telemetry.hasBgc ? (
                 <>
@@ -2384,11 +2611,16 @@ function FloatingWorkspaceWindow({
  * Implements the Big Box Fleet Dock with stickable & draggable sub-components.
  */
 export function WorkspaceManager({ instruments = [] }) {
-  const allInstruments = instruments.length > 0 ? instruments : DEMO_INSTRUMENTS;
+  const storeFleet = useOceanStore((state) => state.fleet);
+  const allInstruments = useMemo(() => {
+    if (storeFleet && storeFleet.length > 0) return storeFleet;
+    if (instruments.length > 0) return instruments;
+    return DEMO_INSTRUMENTS;
+  }, [storeFleet, instruments]);
 
-  // Initialize with the primary demo instrument docked in the Big Box
+  // Initialize with ONLY the currently selected dynamic Argo float docked in the Big Box
   const [windows, setWindows] = useState(() => {
-    const firstInst = (instruments.length > 0 ? instruments : DEMO_INSTRUMENTS)[0];
+    const firstInst = allInstruments[0];
     if (!firstInst) return [];
     return [
       {
@@ -2539,7 +2771,7 @@ export function WorkspaceManager({ instruments = [] }) {
         instrumentData: inst,
       };
 
-      // STRICT DEDUPLICATION: Make sure only ONE instance of this device exists in right box, placed at top
+      // STRICT SINGLE-FLOAT ENFORCEMENT: Only show the selected Argo float in the Big Box
       setWindows((prev) => {
         const existing = prev.find(
           (w) => w.instrumentId === inst.id || (w.id && w.id.includes(inst.id))
@@ -2555,10 +2787,7 @@ export function WorkspaceManager({ instruments = [] }) {
               instrumentData: inst,
             }
           : newWin;
-        const others = prev.filter(
-          (w) => w.instrumentId !== inst.id && !(w.id && w.id.includes(inst.id))
-        );
-        return [winToActivate, ...others];
+        return [winToActivate];
       });
 
       setActiveWindowId(winId);
@@ -2861,14 +3090,16 @@ export function WorkspaceManager({ instruments = [] }) {
                   <p style={{ fontSize: '0.7rem', lineHeight: 1.5, maxWidth: 240, margin: 0 }}>
                     Click on any instrument chip in the bottom <strong>Sector Fleet</strong> bar or <strong>+ Add Instrument</strong> to dock telemetry sub-cards here.
                   </p>
-                  <button
-                    type="button"
-                    className="telemetry-action-btn"
-                    style={{ marginTop: 8 }}
-                    onClick={() => openInstrument(allInstruments[0]?.id || 'argo-7902070')}
-                  >
-                    Inspect Float #{allInstruments[0]?.floatId || allInstruments[0]?.id?.replace('argo-', '') || '7902070'}
-                  </button>
+                  {allInstruments[0]?.id && (
+                    <button
+                      type="button"
+                      className="telemetry-action-btn"
+                      style={{ marginTop: 8 }}
+                      onClick={() => openInstrument(allInstruments[0].id)}
+                    >
+                      Inspect Float #{allInstruments[0].floatId || String(allInstruments[0].id).replace('argo-', '')}
+                    </button>
+                  )}
                 </div>
               ) : (
                 dockedWindows.map((win) => (

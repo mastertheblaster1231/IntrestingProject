@@ -1,8 +1,13 @@
 import { create } from "zustand";
-import { DEMO_INSTRUMENTS } from "./instruments.js";
+import {
+  DEMO_INSTRUMENTS,
+  saveSelectedArgoFloat,
+  setDynamicFleet,
+} from "./instruments.js";
 import {
   fetchLiveArgoProfile,
   getProfileAtDepth,
+  interpolateProfileField,
 } from "../services/argoService.js";
 import { fetchArgoDepthSlice } from "../services/argoBackendService.js";
 import { apiUrl } from "../services/api.js";
@@ -37,6 +42,8 @@ import {
 
 /** Timeout for model API calls (public backend, was 30000) */
 const MODEL_API_TIMEOUT_MS = 60000; // public backend + ERDDAP (was 30000)
+const _inflightSelectFloat = new Map();
+let _modelComparisonSeq = 0;
 
 // ─── STORE ───────────────────────────────────────────────────────────────────
 export const useOceanStore = create((set, get) => ({
@@ -441,8 +448,7 @@ export const useOceanStore = create((set, get) => ({
   // ═══════════════════════════════════════════════════════════════════════════
 
   /**
-   * Primary Fleet Registry: strictly the 3 representative oceanographic instruments
-   * (Argo Lagrangian drifter, Autonomous Slocum glider, and shipboard CTD rosette)
+   * Primary Fleet Registry: dynamically holds ONLY the currently selected Argo float
    */
   fleet: DEMO_INSTRUMENTS,
 
@@ -623,9 +629,9 @@ export const useOceanStore = create((set, get) => ({
     const isoString = dateObj.toISOString();
 
     const { activeInstrument, targetDepth } = get();
-    const instId = activeInstrument?.id || "argo-2902351";
+    const instId = activeInstrument?.id || DEMO_INSTRUMENTS[0]?.id || "";
     const depth = targetDepth ?? 15;
-    const dyn = getInstrumentComparisonData(instId, depth, isoString);
+    const dyn = instId ? getInstrumentComparisonData(instId, depth, isoString) : { observed: {}, model: {}, delta: {}, variables: {} };
 
     set((state) => ({
       selectedTimestamp: isoString,
@@ -657,8 +663,8 @@ export const useOceanStore = create((set, get) => ({
     }
   },
 
-  // ─── MULTI-DEVICE COMPARISON STATE (Requirement 3) ──────────────────────
-  comparedInstruments: [DEMO_INSTRUMENTS[0]?.id || "argo-2902351", "glider-slocum-04"],
+  // ─── MULTI-DEVICE COMPARISON STATE ──────────────────────────────────────
+  comparedInstruments: DEMO_INSTRUMENTS[0]?.id ? [DEMO_INSTRUMENTS[0].id] : [],
 
   setComparedInstruments: (instruments) => {
     const list = Array.isArray(instruments) ? instruments : [instruments];
@@ -704,11 +710,15 @@ export const useOceanStore = create((set, get) => ({
    * observations with 4D NetCDF ocean model vertical grid levels.
    */
   // ─── INDEPENDENT INSTRUMENT SPATIAL COORDINATES ─────────────────────────
-  instruments: {
-    [DEMO_INSTRUMENTS[0]?.id || "argo-2902351"]: { depth: 15, x: 0, z: 0 },
-    "glider-slocum-04": { depth: 190, transectDistance: 25, x: 0, z: 0 },
-    "ctd-rosette-01": { depth: 1200, x: 0, z: 0 },
-  },
+  instruments: DEMO_INSTRUMENTS[0]?.id
+    ? {
+        [DEMO_INSTRUMENTS[0].id]: {
+          depth: DEMO_INSTRUMENTS[0].depthMeters ?? 15,
+          x: 0,
+          z: 0,
+        },
+      }
+    : {},
 
   targetDepth: 15,
   activeInstrumentDepth: 15, // synchronized alias for backwards compatibility
@@ -762,7 +772,8 @@ export const useOceanStore = create((set, get) => ({
       Math.min(4000, Math.round(Number(depth) || 0)),
     );
     const activeInstrument = get().activeInstrument;
-    const activeId = activeInstrument?.id || "argo-2902351";
+    const activeId = activeInstrument?.id || DEMO_INSTRUMENTS[0]?.id || "";
+    if (!activeId) return;
     const ts = get().selectedTimestamp || new Date().toISOString();
     const dyn = getInstrumentComparisonData(activeId, clampedDepth, ts);
 
@@ -949,8 +960,9 @@ export const useOceanStore = create((set, get) => ({
   fetchArgoBGCTelemetry: async (
     depthMeters = 15,
     timestamp = null,
-    platformNumber = "2902251",
+    platformNumber = null,
   ) => {
+    if (!platformNumber) return null;
     set({ isFetchingArgoTelemetry: true });
     try {
       const data = await fetchArgoDepthSlice(
@@ -959,11 +971,67 @@ export const useOceanStore = create((set, get) => ({
         timestamp,
       );
       if (data) {
-        set({
-          argoTelemetry: data,
-          bgcOptics: data.bgc_optics_and_diagnostics || null,
-          hydraulicsTelemetry: data.hydraulics_telemetry || null,
-          isFetchingArgoTelemetry: false,
+        set((state) => {
+          const vars = data.primary_oceanographic_variables || {};
+          const aiPred = data.ai_prediction?.is_predicted || {};
+          const prevComp = state.modelComparison || {};
+          const prevObs = prevComp.observed || {};
+          const prevMod = prevComp.model || {};
+          const matchesDepth =
+            Math.abs((Number(data.requested_depth) || 0) - (Number(state.targetDepth) || 0)) <= 2;
+
+          if (!matchesDepth) {
+            return {
+              argoTelemetry: data,
+              bgcOptics: data.bgc_optics_and_diagnostics || null,
+              hydraulicsTelemetry: data.hydraulics_telemetry || null,
+              isFetchingArgoTelemetry: false,
+            };
+          }
+
+          const nextObs = {
+            ...prevObs,
+            dissolvedOxygen:
+              prevObs.dissolvedOxygen ?? (vars.dissolved_oxygen_umol_kg ?? vars.doxy ?? null),
+            chlorophyll:
+              prevObs.chlorophyll ?? (vars.chlorophyll_a_mg_m3 ?? vars.chla ?? null),
+            currentSpeed:
+              prevObs.currentSpeed ?? (vars.current_speed_m_s ?? null),
+            currentDirection:
+              prevObs.currentDirection ?? (vars.current_direction_deg ?? null),
+          };
+
+          const nextDelta = { ...(prevComp.delta || {}) };
+          for (const k of ["dissolvedOxygen", "chlorophyll", "currentSpeed", "currentDirection"]) {
+            const o = nextObs[k];
+            const m = prevMod[k];
+            nextDelta[k] =
+              o != null && m != null && !isNaN(o) && !isNaN(m)
+                ? calculateDelta(k, o, m)
+                : null;
+          }
+
+          return {
+            argoTelemetry: data,
+            bgcOptics: data.bgc_optics_and_diagnostics || null,
+            hydraulicsTelemetry: data.hydraulics_telemetry || null,
+            isFetchingArgoTelemetry: false,
+            modelComparison: {
+              ...prevComp,
+              observed: nextObs,
+              delta: nextDelta,
+              aiMethod: data.ai_prediction?.method || prevComp.aiMethod || null,
+              aiCurrentMethod: data.ai_prediction?.current_method || prevComp.aiCurrentMethod || null,
+              aiPredicted: {
+                ...(prevComp.aiPredicted || {}),
+                observed: {
+                  dissolvedOxygen: Boolean(aiPred.doxy) && prevObs.dissolvedOxygen == null,
+                  chlorophyll: Boolean(aiPred.chla) && prevObs.chlorophyll == null,
+                  currentSpeed: Boolean(aiPred.current_speed_m_s) && prevObs.currentSpeed == null,
+                },
+              },
+            },
+          };
         });
         return data;
       }
@@ -998,14 +1066,21 @@ export const useOceanStore = create((set, get) => ({
    */
   selectFloat: async (floatId) => {
     const rawId = String(floatId).replace(/^argo-/i, "");
+    if (_inflightSelectFloat.has(rawId)) {
+      return _inflightSelectFloat.get(rawId);
+    }
 
+    const runSelect = async () => {
     // 0. IMMEDIATE LOCAL SYNC (0ms UI latency, eliminates lag while awaiting ERDDAP)
     const currentFleet = get().fleet || DEMO_INSTRUMENTS;
     const localMetaImmediate =
       currentFleet.find((d) => d.id === `argo-${rawId}` || d.floatId === rawId) ||
       DEMO_INSTRUMENTS.find((d) => d.id === `argo-${rawId}` || d.floatId === rawId);
 
-    if (localMetaImmediate) {
+    const sameFloatAlreadyActive = get().activeInstrument?.floatId === rawId;
+    const existingSliderDepth = get().activeInstrumentDepth;
+
+    if (localMetaImmediate && !sameFloatAlreadyActive) {
       const immediateDepth = Math.round(
         localMetaImmediate.geoCoordinates?.depthM ??
           localMetaImmediate.depthMeters ??
@@ -1089,6 +1164,9 @@ export const useOceanStore = create((set, get) => ({
     const instrumentData = {
       id: `argo-${rawId}`,
       floatId: rawId,
+      wmoId: rawId,
+      type: "argo",
+      position: [0.0, 0.0, 1.5],
       name: argoProfile.name || `Argo Float #${rawId}`,
       platform: localMeta?.platform || "APEX Profiling Float",
       lat: argoProfile.lat,
@@ -1135,34 +1213,52 @@ export const useOceanStore = create((set, get) => ({
       },
     };
 
-    // Update fleet list so FleetBar reflects this selected float
-    const baseFleet = get().fleet && get().fleet.length > 0 ? get().fleet : DEMO_INSTRUMENTS;
-    const otherFleet = baseFleet.filter((f) => f.type !== "argo" && !f.id.includes("argo"));
-    const updatedFleet = [instrumentData, ...otherFleet];
+    // Keep ONLY the currently selected dynamic Argo float in the fleet
+    const updatedFleet = [instrumentData];
+    setDynamicFleet(updatedFleet);
+    saveSelectedArgoFloat({
+      floatId: rawId,
+      wmoId: rawId,
+      name: instrumentData.name,
+      lat: instrumentData.lat,
+      lon: instrumentData.lon,
+      sea: instrumentData.sea,
+      region: instrumentData.region,
+      surfaceTemp: instrumentData.temp,
+      surfaceSalinity: instrumentData.salinity,
+      cycleNumber: instrumentData.cycle,
+      timestamp: instrumentData.timestamp,
+      source: instrumentData.sourceLabel,
+    });
+
+    // Preserve current slider depth if user already moved it on this same float.
+    const latestActiveDepth = get().activeInstrumentDepth;
+    const resolvedDepth =
+      sameFloatAlreadyActive && Number.isFinite(latestActiveDepth)
+        ? latestActiveDepth
+        : (Number.isFinite(existingSliderDepth) && get().activeInstrument?.floatId === rawId
+            ? existingSliderDepth
+            : floatPhysicalDepth);
 
     // Store the raw ArgoProfile internally for depth-slider recalculation
-    // AND reset targetDepth and activeInstrumentDepth to this float's physical depth.
     set((state) => ({
       _activeArgoProfile: argoProfile,
       activeInstrument: instrumentData,
       fleet: updatedFleet,
-      targetDepth: floatPhysicalDepth,
-      activeInstrumentDepth: floatPhysicalDepth,
+      comparedInstruments: [instrumentData.id],
+      targetDepth: resolvedDepth,
+      activeInstrumentDepth: resolvedDepth,
       activeInstrumentHorizontal: 0, // completely isolates horizontal state
       instruments: {
-        ...state.instruments,
         [`argo-${rawId}`]: {
           ...(state.instruments[`argo-${rawId}`] || { x: 0, z: 0 }),
-          depth: floatPhysicalDepth,
+          depth: resolvedDepth,
         },
       },
       isLoadingInstrument: false,
       instrumentError: null,
     }));
 
-    if (DEMO_INSTRUMENTS && DEMO_INSTRUMENTS[0]) {
-      Object.assign(DEMO_INSTRUMENTS[0], instrumentData);
-    }
     if (typeof window !== "undefined") {
       if (window.OCEAN_STATE) {
         window.OCEAN_STATE.selectedInstrument = instrumentData;
@@ -1171,9 +1267,15 @@ export const useOceanStore = create((set, get) => ({
         const mesh =
           window.interactiveInstrumentsMap.get(instrumentData.id) ||
           window.interactiveInstrumentsMap.get(`argo-${rawId}`) ||
-          window.interactiveInstrumentsMap.get("argo-2902351");
+          Array.from(window.interactiveInstrumentsMap.values())[0];
         if (mesh) {
-          mesh.userData.instrumentData = instrumentData;
+          mesh.userData = {
+            isInstrument: true,
+            id: instrumentData.id,
+            instrumentData,
+          };
+          window.interactiveInstrumentsMap.clear();
+          window.interactiveInstrumentsMap.set(instrumentData.id, mesh);
         }
       }
     }
@@ -1182,10 +1284,17 @@ export const useOceanStore = create((set, get) => ({
     await get()._recalculateModelComparison(
       argoProfile,
       instrumentData,
-      floatPhysicalDepth,
+      resolvedDepth,
     );
 
     return instrumentData;
+    };
+
+    const promise = runSelect().finally(() => {
+      _inflightSelectFloat.delete(rawId);
+    });
+    _inflightSelectFloat.set(rawId, promise);
+    return promise;
   },
 
   /**
@@ -1200,6 +1309,7 @@ export const useOceanStore = create((set, get) => ({
    * 4. Applies vector circular math for Current Direction to prevent wrap-around errors.
    */
   _recalculateModelComparison: async (profile, instrument, targetDepthM) => {
+    const seq = ++_modelComparisonSeq;
     const depthM = Math.max(
       0,
       Math.min(4000, Math.round(Number(targetDepthM) || 0)),
@@ -1239,11 +1349,13 @@ export const useOceanStore = create((set, get) => ({
       },
     }));
 
-    // 3. Extract Real NetCDF Model prediction from INCOIS ERDDAP
+    // 3. Extract Real NetCDF Model prediction from INCOIS ERDDAP (+ AI BGC/Current extensions)
     let modelRaw = null;
     let modelSource = "INCOIS ERDDAP (incois_argo_10d_VAM)";
     let modelError = null;
     let modelAvailable = false;
+    let modelAiPredicted = {};
+    let modelAiMethod = null;
 
     try {
       const modelResp = await _fetchModelPoint(
@@ -1254,6 +1366,8 @@ export const useOceanStore = create((set, get) => ({
       );
       if (modelResp && modelResp.available && modelResp.model) {
         modelRaw = modelResp.model;
+        modelAiPredicted = modelResp.ai_predicted || {};
+        modelAiMethod = modelResp.prediction_method || null;
         if (modelResp.matching_metadata?.model_depth != null) {
           provenance.modelDepth = modelResp.matching_metadata.model_depth;
         }
@@ -1274,6 +1388,9 @@ export const useOceanStore = create((set, get) => ({
       modelError = _modelErr.message;
       modelAvailable = false;
     }
+
+    // Drop stale out-of-order responses when user drags depth slider rapidly.
+    if (seq !== _modelComparisonSeq) return;
 
     // 4. Model Variables — GENUINE INCOIS MODEL VALUES ONLY (Zero diurnal offsets for live scientific validation)
     const modelVars = {
@@ -1348,8 +1465,9 @@ export const useOceanStore = create((set, get) => ({
         : 'LIVE (IFREMER Argo GDAC)';
 
     // 6. Atomically update Zustand store with provenance and comparison data
-    set({
+    set((state) => ({
       modelComparison: {
+        ...state.modelComparison,
         targetDepth: depthM,
         observationDepth: provenance.observationDepth,
         modelDepth: provenance.modelDepth,
@@ -1365,15 +1483,25 @@ export const useOceanStore = create((set, get) => ({
         modelSource: modelAvailable ? modelSource : "INCOIS ERDDAP (Model Unavailable)",
         modelAvailable,
         obsSource: obsSourceLabel,
+        aiMethod: modelAiMethod || state.modelComparison?.aiMethod || null,
+        aiPredicted: {
+          ...(state.modelComparison?.aiPredicted || {}),
+          model: {
+            dissolvedOxygen: Boolean(modelAiPredicted.dissolved_oxygen),
+            chlorophyll: Boolean(modelAiPredicted.chlorophyll),
+            currentSpeed: Boolean(modelAiPredicted.current_speed),
+          },
+        },
       },
-    });
+    }));
 
     // Simultaneously fetch full BGC optics and float hydraulics depth-slice
     const rawPlatform =
       instrument?.floatId ||
-      instrument?.id?.replace(/^argo-/i, "") ||
-      "2902251";
-    get().fetchArgoBGCTelemetry(depthM, timestamp, rawPlatform);
+      String(instrument?.id || "").replace(/^argo-/i, "");
+    if (rawPlatform) {
+      get().fetchArgoBGCTelemetry(depthM, timestamp, rawPlatform);
+    }
   },
 
   /**
@@ -1588,7 +1716,7 @@ export function getInstrumentComparisonData(
     };
   }
 
-  const fleet = DEMO_INSTRUMENTS;
+  const fleet = (typeof useOceanStore?.getState === "function" ? useOceanStore.getState()?.fleet : null) || DEMO_INSTRUMENTS;
   const inst = fleet.find((i) => i.id === instrumentId) || fleet[0];
 
   const finalObs = {
@@ -1675,12 +1803,12 @@ function _extractObservationVariables(
     // Check if float profile has real BGC levels
     let doxy = null;
     let chla = null;
-    if (profile?.bgcLevels && Array.isArray(profile.bgcLevels) && profile.bgcLevels.length > 0) {
-      const match = profile.bgcLevels.find((l) => Math.abs(l.depth - depthM) <= 15);
-      if (match) {
-        if (match.doxy != null && !isNaN(match.doxy)) doxy = match.doxy;
-        if (match.chla != null && !isNaN(match.chla)) chla = match.chla;
-      }
+    const bgcLevels = profile?.bgc?.levels || profile?.bgcLevels;
+    if (Array.isArray(bgcLevels) && bgcLevels.length > 0) {
+      const interpO2 = interpolateProfileField(bgcLevels, depthM, "doxy", 1);
+      const interpChl = interpolateProfileField(bgcLevels, depthM, "chla", 3);
+      if (Number.isFinite(interpO2)) doxy = interpO2;
+      if (Number.isFinite(interpChl)) chla = interpChl;
     }
 
     return {

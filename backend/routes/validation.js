@@ -5,9 +5,15 @@ import { fetchCoreProfile, fetchFleet, interpolateAt } from '../services/argoCor
 import { BGC_UNITS, BGC_VARIABLES, discoverBgcFloats, fetchBgcProfile } from '../services/argoBgc.js';
 import { discoverModelDatasets, fetchModelPoint, isModelConfigured } from '../services/modelGrid.js';
 import { CURRENTS_SOURCE, fetchCurrentVectors } from '../services/currentsGrid.js';
+import {
+  predictBiogeochemistry,
+  predictCurrentSpeed,
+  warmupAiPredictor,
+} from '../services/aiPredictor.js';
 import { round } from '../services/sanitize.js';
 
 dotenv.config();
+warmupAiPredictor();
 
 const router = Router();
 
@@ -179,7 +185,8 @@ async function handleDepthSlice(req, res) {
 
   if (!pid) return asError(res, 400, 'platform_number is required');
 
-  const depth = Math.max(0, Math.min(2100, parseFloat(req.query.depth) || 15));
+  const parsedDepth = parseFloat(req.query.depth);
+  const depth = Math.max(0, Math.min(2100, Number.isFinite(parsedDepth) ? parsedDepth : 15));
 
   const rawTime = req.query.timestamp || req.query.time || null;
   let atTime = null;
@@ -205,14 +212,57 @@ async function handleDepthSlice(req, res) {
   const bgcLevels = bgc.status === 'fulfilled' ? bgc.value.levels : [];
   const bgcAvailable = bgc.status === 'fulfilled' ? bgc.value.available : {};
 
+  const tempVal = round(interpolateAt(p.levels, depth, 'temp'), 2);
+  const salVal = round(interpolateAt(p.levels, depth, 'salinity'), 2);
+  const surfaceTemp = p.levels[0]?.temp ?? tempVal;
+
   const variables = {
-    temperature_c: round(interpolateAt(p.levels, depth, 'temp'), 2),
-    salinity_psu: round(interpolateAt(p.levels, depth, 'salinity'), 2),
+    temperature_c: tempVal,
+    salinity_psu: salVal,
   };
 
   for (const v of BGC_VARIABLES) {
     variables[v] = bgcLevels.length ? round(interpolateAt(bgcLevels, depth, v), 4) : null;
   }
+
+  // Hybrid AI prediction when hardware BGC or ADCP sensors are absent
+  const [aiBgc, aiCur] = await Promise.all([
+    predictBiogeochemistry({
+      temp: tempVal,
+      salinity: salVal,
+      depth,
+      lat: p.lat,
+      lon: p.lon,
+      time: p.time,
+    }),
+    predictCurrentSpeed({
+      lat: p.lat,
+      lon: p.lon,
+      depth,
+      temp: tempVal,
+      surfaceTemp,
+      time: p.time,
+    }),
+  ]);
+
+  const rawDoxy = variables.doxy;
+  const rawChla = variables.chla;
+  const isPredicted = {
+    temperature_c: false,
+    salinity_psu: false,
+    doxy: rawDoxy === null,
+    chla: rawChla === null,
+    current_speed_m_s: true,
+  };
+
+  if (rawDoxy === null && aiBgc?.doxy != null) {
+    variables.doxy = aiBgc.doxy;
+  }
+  if (rawChla === null && aiBgc?.chla != null) {
+    variables.chla = aiBgc.chla;
+  }
+  variables.current_speed_m_s = aiCur.speed;
+  variables.current_direction_deg = aiCur.directionDeg;
 
   // Backward-compatible aliases for the existing frontend keys.
   variables.dissolved_oxygen_umol_kg = variables.doxy;
@@ -224,23 +274,44 @@ async function handleDepthSlice(req, res) {
     timestamp: p.time,
     interpolation: 'linear between measured levels',
     primary_oceanographic_variables: variables,
+    bgc_optics_and_diagnostics: {
+      seawater_density_kg_m3: aiBgc.density,
+      sound_speed_m_s: aiBgc.soundSpeed,
+      par_umol_m2_s: aiBgc.par,
+      cdom_ppb: aiBgc.cdom,
+    },
+    ai_prediction: {
+      enabled: true,
+      is_predicted: isPredicted,
+      method: aiBgc.method,
+      current_method: aiCur.method,
+      inputs: aiBgc.inputs,
+      nearest_bgc_anchor: aiBgc.nearestBgcAnchor,
+    },
     available: {
       temperature_c: variables.temperature_c !== null,
       salinity_psu: variables.salinity_psu !== null,
+      doxy: variables.doxy !== null,
+      chla: variables.chla !== null,
+      current_speed_m_s: variables.current_speed_m_s !== null,
       ...bgcAvailable,
     },
-    units: { temperature_c: '°C', salinity_psu: 'PSU', ...BGC_UNITS },
+    units: {
+      temperature_c: '°C',
+      salinity_psu: 'PSU',
+      current_speed_m_s: 'm/s',
+      ...BGC_UNITS,
+    },
     metadata: {
       coordinates: { lat: p.lat, lon: p.lon },
       cycle_number: p.cycle_number,
       data_source: 'ifremer-erddap',
-      bgc_source: bgc.status === 'fulfilled' ? 'ifremer-erddap-bgc' : null,
+      bgc_source: bgc.status === 'fulfilled' ? 'ifremer-erddap-bgc' : 'ai-virtual-sensor',
       measured_depth_range: p.levels.length
         ? [p.levels[0].depth, p.levels[p.levels.length - 1].depth]
         : null,
       notes:
-        'Current speed and direction are not measured by Argo floats and are ' +
-        'therefore not reported here. Use a model product for currents.',
+        'Missing BGC / current speed sensors are estimated via physics-informed CANYON-style AI and baroclinic geostrophic shear from live T, S, depth & coordinates.',
     },
     errors: bgc.status === 'rejected' ? [`bgc: ${bgc.reason.message}`] : [],
   });
@@ -262,9 +333,47 @@ router.get('/model/point', async (req, res) => {
 
   try {
     const result = await fetchModelPoint({ lat, lon, depth, time: req.query.time });
+    const modT = result.variables?.temperature ?? null;
+    const modS = result.variables?.salinity ?? null;
+
+    const [aiModBgc, aiModCur] = await Promise.all([
+      predictBiogeochemistry({
+        temp: modT,
+        salinity: modS,
+        depth,
+        lat,
+        lon,
+        time: req.query.time || null,
+      }),
+      predictCurrentSpeed({
+        lat,
+        lon,
+        depth,
+        temp: modT,
+        time: req.query.time || null,
+      }),
+    ]);
+
+    const enrichedModel = {
+      ...(result.variables || {}),
+      dissolved_oxygen: aiModBgc?.doxy ?? null,
+      chlorophyll: aiModBgc?.chla ?? null,
+      current_speed: aiModCur?.speed ?? null,
+      current_direction: aiModCur?.directionDeg ?? null,
+    };
+
     res.json({
       ...result,
-      model: result.variables,
+      variables: enrichedModel,
+      model: enrichedModel,
+      ai_predicted: {
+        temperature: modT == null,
+        salinity: modS == null,
+        dissolved_oxygen: aiModBgc?.doxy != null,
+        chlorophyll: aiModBgc?.chla != null,
+        current_speed: aiModCur?.speed != null,
+      },
+      prediction_method: aiModBgc?.method,
       data_source: result.source ?? null,
       depth,
     });
@@ -287,6 +396,7 @@ const VARIABLE_DEFS = [
   ['temp', 'Temp', '°C', 'temperature'],
   ['psal', 'Salinity', 'PSU', 'salinity'],
   ['doxy', 'O₂ Diss', BGC_UNITS.doxy, 'dissolved_oxygen'],
+  ['curr', 'Speed', 'm/s', 'current_speed'],
   ['chla', 'Chl-a', BGC_UNITS.chla, 'chlorophyll'],
 ];
 
@@ -336,7 +446,8 @@ function emptyValidationResponse(pid, depth, requestedTime, reason) {
  */
 async function handleValidation(req, res) {
   const pid = String(req.query.platform_number || '').replace(/^argo-/i, '').trim();
-  const depth = Math.max(0, Math.min(2100, parseFloat(req.query.depth) || 15));
+  const parsedDepth = parseFloat(req.query.depth);
+  const depth = Math.max(0, Math.min(2100, Number.isFinite(parsedDepth) ? parsedDepth : 15));
   const rawTime = req.query.time ? String(req.query.time).trim() : null;
 
   if (!pid) return asError(res, 400, 'platform_number is required');
@@ -368,11 +479,12 @@ async function handleValidation(req, res) {
   const p = core.value;
   const bgcLevels = bgc.status === 'fulfilled' ? bgc.value.levels : [];
 
-  const observed = {
+  const rawObserved = {
     temp: round(interpolateAt(p.levels, depth, 'temp'), 2),
     psal: round(interpolateAt(p.levels, depth, 'salinity'), 2),
     doxy: bgcLevels.length ? round(interpolateAt(bgcLevels, depth, 'doxy'), 1) : null,
     chla: bgcLevels.length ? round(interpolateAt(bgcLevels, depth, 'chla'), 3) : null,
+    curr: null,
   };
 
   let model = { available: false, reason: 'not requested', variables: {} };
@@ -387,9 +499,79 @@ async function handleValidation(req, res) {
     }
   }
 
+  const modTemp = model.available ? (model.variables.temperature ?? null) : null;
+  const modPsal = model.available ? (model.variables.salinity ?? null) : null;
+  const surfaceTemp = p.levels[0]?.temp ?? rawObserved.temp;
+
+  const [aiObsBgc, aiModBgc, aiCurObs, aiCurMod] = await Promise.all([
+    rawObserved.doxy === null || rawObserved.chla === null
+      ? predictBiogeochemistry({
+          temp: rawObserved.temp,
+          salinity: rawObserved.psal,
+          depth,
+          lat: p.lat,
+          lon: p.lon,
+          time: p.time,
+        })
+      : Promise.resolve(null),
+    predictBiogeochemistry({
+      temp: modTemp ?? rawObserved.temp,
+      salinity: modPsal ?? rawObserved.psal,
+      depth,
+      lat: p.lat,
+      lon: p.lon,
+      time: p.time,
+    }),
+    predictCurrentSpeed({
+      lat: p.lat,
+      lon: p.lon,
+      depth,
+      temp: rawObserved.temp,
+      surfaceTemp,
+      time: p.time,
+    }),
+    predictCurrentSpeed({
+      lat: p.lat,
+      lon: p.lon,
+      depth,
+      temp: modTemp ?? rawObserved.temp,
+      surfaceTemp,
+      time: p.time,
+    }),
+  ]);
+
+  const observed = {
+    temp: rawObserved.temp,
+    psal: rawObserved.psal,
+    doxy: rawObserved.doxy ?? aiObsBgc?.doxy ?? null,
+    chla: rawObserved.chla ?? aiObsBgc?.chla ?? null,
+    curr: aiCurObs?.speed ?? null,
+  };
+
+  const modelFilled = {
+    temperature: modTemp,
+    salinity: modPsal,
+    dissolved_oxygen: aiModBgc?.doxy ?? null,
+    chlorophyll: aiModBgc?.chla ?? null,
+    current_speed: aiCurMod?.speed ?? null,
+  };
+
   const pair = (key, name, unit, modelKey) => {
     const obs = observed[key];
-    const mod = model.available ? (model.variables[modelKey] ?? null) : null;
+    const mod = modelFilled[modelKey] ?? null;
+    const obsIsPred =
+      key === 'curr'
+        ? obs !== null
+        : (key === 'doxy' || key === 'chla') && rawObserved[key] === null && obs !== null;
+    const modIsPred = (key === 'doxy' || key === 'chla' || key === 'curr') && mod !== null;
+
+    const methodDesc =
+      key === 'curr'
+        ? aiCurObs.method
+        : obsIsPred || modIsPred
+          ? `${(aiObsBgc || aiModBgc)?.method || 'CANYON-style Physics/NN AI'} (from T, S, Depth=${depth}m)`
+          : null;
+
     return {
       key,
       name,
@@ -397,9 +579,18 @@ async function handleValidation(req, res) {
       observed: obs,
       model: mod,
       delta: obs !== null && mod !== null ? round(obs - mod, 3) : null,
-      observed_source: obs === null ? null : key === 'doxy' || key === 'chla'
-        ? 'ifremer-erddap-bgc'
-        : 'ifremer-erddap',
+      observed_is_predicted: obsIsPred,
+      model_is_predicted: modIsPred,
+      prediction_method: methodDesc,
+      prediction_inputs: obsIsPred || modIsPred ? (aiObsBgc || aiModBgc)?.inputs : null,
+      observed_source:
+        obs === null
+          ? null
+          : obsIsPred
+            ? 'ai-virtual-sensor'
+            : key === 'doxy' || key === 'chla'
+              ? 'ifremer-erddap-bgc'
+              : 'ifremer-erddap',
       reason:
         obs === null
           ? `no ${name} measurement at ${depth} m on this float${atTime ? ' near the requested time' : ''}`
@@ -415,13 +606,17 @@ async function handleValidation(req, res) {
     depth_level: `${depth}m`,
     time: p.time,
     requested_time: atTime,
-    // The float drifts between dives — this cycle's position is not
-    // necessarily where it is "now". Label it as such in the UI when atTime
-    // is set, rather than showing it as a live position.
     location: { lat: p.lat, lon: p.lon },
     model: { available: model.available, reason: model.reason, source: model.source ?? null },
+    ai_diagnostics: {
+      density_kg_m3: (aiObsBgc || aiModBgc)?.density ?? null,
+      sound_speed_m_s: (aiObsBgc || aiModBgc)?.soundSpeed ?? null,
+      par_umol_m2_s: (aiObsBgc || aiModBgc)?.par ?? null,
+      cdom_ppb: (aiObsBgc || aiModBgc)?.cdom ?? null,
+      nearest_bgc_anchor: (aiObsBgc || aiModBgc)?.nearestBgcAnchor ?? null,
+    },
     variables: VARIABLE_DEFS.map(([key, name, unit, modelKey]) => pair(key, name, unit, modelKey)),
-    qc: 'Argo QC flags 1, 2, 5 accepted; values outside physical range rejected',
+    qc: 'Argo QC flags 1, 2, 5 accepted; AI virtual sensors clearly marked for unequipped BGC/current parameters',
     errors: bgc.status === 'rejected' ? [`bgc: ${bgc.reason.message}`] : [],
   });
 }

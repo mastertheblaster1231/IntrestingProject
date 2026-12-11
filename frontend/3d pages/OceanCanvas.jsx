@@ -28,8 +28,13 @@ export function OceanCanvas({ instruments = [] }) {
   const setCurrentDepth = useOceanStore((state) => state.setCurrentDepth);
   const fetchAndSetInstrument = useOceanStore((state) => state.fetchAndSetInstrument);
   const activeInstrument = useOceanStore((state) => state.activeInstrument);
-  const activeInstrumentId = activeInstrument?.id || 'argo-2902351';
-  const depth = useOceanStore((state) => state.instruments[activeInstrumentId]?.depth ?? state.activeInstrumentDepth ?? 0);
+  const activeInstrumentId = activeInstrument?.id || '';
+  const depth = useOceanStore(
+    (state) =>
+      (activeInstrumentId && state.instruments[activeInstrumentId]?.depth) ??
+      state.activeInstrumentDepth ??
+      0
+  );
   const transectDistance = useOceanStore(
     (state) => state.instruments['glider-slocum-04']?.transectDistance ?? state.activeInstrumentHorizontal ?? 25
   );

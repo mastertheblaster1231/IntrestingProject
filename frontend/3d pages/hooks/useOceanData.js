@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react';
  */
 import { apiUrl } from '../../services/api.js';
 
-export function useOceanData(selectedFloatId = '2902351', activeDepth = 15) {
+export function useOceanData(selectedFloatId = null, activeDepth = 15) {
   const [isLive, setIsLive] = useState(false);
   const [fleet, setFleet] = useState([]);
   const [validationData, setValidationData] = useState(null);
@@ -32,7 +32,10 @@ export function useOceanData(selectedFloatId = '2902351', activeDepth = 15) {
 
   // 2. Fetch Validation Matrix on Float or Depth Change
   useEffect(() => {
-    fetch(apiUrl(`/api/validation?platform_number=${selectedFloatId}&depth=${activeDepth}`))
+    if (!selectedFloatId) return;
+    const cleanId = String(selectedFloatId).replace(/^argo-/i, '');
+    if (!cleanId) return;
+    fetch(apiUrl(`/api/validation?platform_number=${cleanId}&depth=${activeDepth}`))
       .then((res) => res.json())
       .then((data) => setValidationData(data))
       .catch((err) => console.error(err));

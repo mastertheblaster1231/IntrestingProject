@@ -16,9 +16,11 @@ import {
   ShareableStateService,
 } from "./oceanDataService.js";
 import {
-  createInstrumentObject,
   DEMO_INSTRUMENTS,
-  createGliderSawtoothTrail,
+  saveSelectedArgoFloat,
+  getStoredArgoFloat,
+  buildDynamicArgoInstrument,
+  setDynamicFleet,
 } from "./instruments.js";
 import { fetchArgoDepthSlice } from "../services/argoBackendService.js";
 import { useOceanStore } from "./useOceanStore.js";
@@ -853,6 +855,7 @@ window.updateLiveDepthData = function (depthMeters) {
     currentFloatData,
     depthMeters,
   );
+  if (!interp) return;
 
   const tempEl = document.getElementById("descTemp");
   const tempLabelEl = document.getElementById("descTempLabel");
@@ -862,23 +865,35 @@ window.updateLiveDepthData = function (depthMeters) {
   const chlEl = document.getElementById("descChlorophyll");
 
   if (tempEl) {
-    tempEl.textContent = `${interp.temperatureC.toFixed(1)} °C`;
+    tempEl.textContent =
+      typeof interp.temperatureC === "number" && Number.isFinite(interp.temperatureC)
+        ? `${interp.temperatureC.toFixed(1)} °C`
+        : "—";
   }
   if (tempLabelEl) {
     tempLabelEl.textContent =
       depthMeters === 0 ? "🌡 Surface Temp" : `🌡 Temp (@ ${depthMeters}m)`;
   }
   if (salEl) {
-    salEl.textContent = `${interp.salinityPSU.toFixed(1)} PSU`;
+    salEl.textContent =
+      typeof interp.salinityPSU === "number" && Number.isFinite(interp.salinityPSU)
+        ? `${interp.salinityPSU.toFixed(1)} PSU`
+        : "—";
   }
   if (depthEl) {
     depthEl.textContent = `${depthMeters} m / 2000 m`;
   }
   if (oxyEl) {
-    oxyEl.textContent = `${interp.dissolvedOxygenUmolKg} μmol/kg`;
+    oxyEl.textContent =
+      typeof interp.dissolvedOxygenUmolKg === "number" && Number.isFinite(interp.dissolvedOxygenUmolKg)
+        ? `${interp.dissolvedOxygenUmolKg} μmol/kg`
+        : "— (Core Argo)";
   }
   if (chlEl) {
-    chlEl.textContent = `${interp.chlorophyllMgM3.toFixed(2)} mg/m³`;
+    chlEl.textContent =
+      typeof interp.chlorophyllMgM3 === "number" && Number.isFinite(interp.chlorophyllMgM3)
+        ? `${interp.chlorophyllMgM3.toFixed(2)} mg/m³`
+        : "— (Core Argo)";
   }
 
   // Update live depth marker line on the docked SVG profile chart
@@ -898,20 +913,25 @@ window.updateLiveDepthData = function (depthMeters) {
   }
 
   // ─── QUERY BGC ARGO FASTAPI DEPTH-SLICE BACKEND ────────────────────────────
-  const rawPlatform = (window.OCEAN_STATE?.selectedInstrument?.floatId) ||
-                      (currentStation?.platformNumber) ||
-                      '2902251';
+  const rawPlatform =
+    window.OCEAN_STATE?.selectedInstrument?.floatId ||
+    window.oceanStore?.getState?.()?.activeInstrument?.floatId ||
+    currentStation?.wmoId ||
+    currentStation?.platformNumber ||
+    getStoredArgoFloat()?.floatId;
   const timestamp = window.currentTemporalTimestamp || null;
 
-  fetchArgoDepthSlice(rawPlatform, depthMeters, timestamp)
-    .then((backendData) => {
-      if (backendData) {
-        window.updateBGCTelemetryFromBackend(backendData);
-      }
-    })
-    .catch((err) => {
-      // Backend errors handled gracefully with procedural fallback
-    });
+  if (rawPlatform) {
+    fetchArgoDepthSlice(rawPlatform, depthMeters, timestamp)
+      .then((backendData) => {
+        if (backendData) {
+          window.updateBGCTelemetryFromBackend(backendData);
+        }
+      })
+      .catch(() => {
+        // Backend errors handled gracefully with profile fallback
+      });
+  }
 };
 
 /**
@@ -924,6 +944,8 @@ window.updateBGCTelemetryFromBackend = function (data) {
   const optics = data.bgc_optics_and_diagnostics;
   const hydraulics = data.hydraulics_telemetry;
   const meta = data.metadata;
+
+  const aiPred = data.ai_prediction?.is_predicted || {};
 
   if (vars) {
     const tempEl = document.getElementById("descTemp");
@@ -939,13 +961,13 @@ window.updateBGCTelemetryFromBackend = function (data) {
       salEl.textContent = `${vars.salinity_psu.toFixed(1)} PSU`;
     }
     if (oxyEl && vars.dissolved_oxygen_umol_kg != null) {
-      oxyEl.textContent = `${vars.dissolved_oxygen_umol_kg.toFixed(0)} μmol/kg`;
+      oxyEl.textContent = `${vars.dissolved_oxygen_umol_kg.toFixed(0)} μmol/kg${aiPred.doxy ? " (AI)" : ""}`;
     }
     if (chlEl && vars.chlorophyll_a_mg_m3 != null) {
-      chlEl.textContent = `${vars.chlorophyll_a_mg_m3.toFixed(2)} mg/m³`;
+      chlEl.textContent = `${vars.chlorophyll_a_mg_m3.toFixed(2)} mg/m³${aiPred.chla ? " (AI)" : ""}`;
     }
     if (currentEl && vars.current_speed_m_s != null) {
-      currentEl.textContent = `${vars.current_speed_m_s.toFixed(2)} m/s → NE`;
+      currentEl.textContent = `${vars.current_speed_m_s.toFixed(2)} m/s${aiPred.current_speed_m_s ? " (AI)" : ""}`;
     }
   }
 
@@ -953,7 +975,9 @@ window.updateBGCTelemetryFromBackend = function (data) {
   if (meta) {
     const coordsEl = document.getElementById("descCoords");
     if (coordsEl && meta.coordinates) {
-      coordsEl.textContent = `${meta.coordinates.latitude}, ${meta.coordinates.longitude}`;
+      const la = meta.coordinates.lat ?? meta.coordinates.latitude;
+      const lo = meta.coordinates.lon ?? meta.coordinates.longitude;
+      if (la != null && lo != null) coordsEl.textContent = `${la}, ${lo}`;
     }
     const modelSourceEl = document.getElementById("descModelSource");
     if (modelSourceEl && meta.data_source) {
@@ -967,25 +991,30 @@ window.updateBGCTelemetryFromBackend = function (data) {
 
   // Update BGC optics & diagnostics if DOM elements exist
   if (optics) {
+    const rho = optics.seawater_density_kg_m3 ?? optics.potential_density_kg_m3;
+    const snd = optics.sound_speed_m_s ?? optics.sound_velocity_m_s;
+    const par = optics.par_umol_m2_s ?? optics.downwelling_par_umol_m2_s;
+    const cdom = optics.cdom_ppb ?? optics.cdom_fluorescence_ppb;
+
     const densityEl = document.getElementById("descDensity");
-    if (densityEl && optics.potential_density_kg_m3 != null) {
-      densityEl.textContent = `${optics.potential_density_kg_m3.toFixed(2)} kg/m³`;
+    if (densityEl && rho != null) {
+      densityEl.textContent = `${rho.toFixed(2)} kg/m³`;
     }
     const soundSpeedEl = document.getElementById("descSoundSpeed");
-    if (soundSpeedEl && optics.sound_velocity_m_s != null) {
-      soundSpeedEl.textContent = `${optics.sound_velocity_m_s.toFixed(1)} m/s`;
+    if (soundSpeedEl && snd != null) {
+      soundSpeedEl.textContent = `${snd.toFixed(1)} m/s`;
     }
     const parEl = document.getElementById("descPar");
-    if (parEl && optics.downwelling_par_umol_m2_s != null) {
-      parEl.textContent = `${optics.downwelling_par_umol_m2_s.toFixed(1)} μmol/m²·s`;
+    if (parEl && par != null) {
+      parEl.textContent = `${par.toFixed(1)} μmol/m²·s`;
     }
     const bbpEl = document.getElementById("descBbp");
     if (bbpEl && optics.backscattering_bbp_m_inv != null) {
       bbpEl.textContent = `${optics.backscattering_bbp_m_inv.toFixed(5)} m⁻¹`;
     }
     const cdomEl = document.getElementById("descCdom");
-    if (cdomEl && optics.cdom_fluorescence_ppb != null) {
-      cdomEl.textContent = `${optics.cdom_fluorescence_ppb.toFixed(2)} ppb`;
+    if (cdomEl && cdom != null) {
+      cdomEl.textContent = `${cdom.toFixed(2)} ppb`;
     }
     const oxySatEl = document.getElementById("descOxySat");
     if (oxySatEl && optics.oxygen_saturation_pct != null) {
@@ -1104,12 +1133,21 @@ function renderProfileChart(profileData) {
   let oxyPts = [];
 
   profileData.forEach((pt) => {
-    const y = getY(pt.depthMeters);
-    tempPts.push(`${getXTemp(pt.temperatureC).toFixed(1)},${y.toFixed(1)}`);
-    salPts.push(`${getXSal(pt.salinityPSU).toFixed(1)},${y.toFixed(1)}`);
-    oxyPts.push(
-      `${getXOxy(pt.dissolvedOxygenUmolKg).toFixed(1)},${y.toFixed(1)}`
-    );
+    const dVal = pt.depthMeters ?? pt.depth;
+    const tVal = pt.temperatureC ?? pt.temp;
+    const sVal = pt.salinityPSU ?? pt.sal;
+    const oVal = pt.dissolvedOxygenUmolKg;
+    if (!Number.isFinite(dVal)) return;
+    const y = getY(dVal);
+    if (typeof tVal === "number" && Number.isFinite(tVal)) {
+      tempPts.push(`${getXTemp(tVal).toFixed(1)},${y.toFixed(1)}`);
+    }
+    if (typeof sVal === "number" && Number.isFinite(sVal)) {
+      salPts.push(`${getXSal(sVal).toFixed(1)},${y.toFixed(1)}`);
+    }
+    if (typeof oVal === "number" && Number.isFinite(oVal)) {
+      oxyPts.push(`${getXOxy(oVal).toFixed(1)},${y.toFixed(1)}`);
+    }
   });
 
   // Draw Polylines
@@ -1125,10 +1163,13 @@ function renderProfileChart(profileData) {
 
   // Data point dots on temperature
   profileData.forEach((pt) => {
-    const x = getXTemp(pt.temperatureC);
-    const y = getY(pt.depthMeters);
+    const dVal = pt.depthMeters ?? pt.depth;
+    const tVal = pt.temperatureC ?? pt.temp;
+    if (!Number.isFinite(dVal) || typeof tVal !== "number" || !Number.isFinite(tVal)) return;
+    const x = getXTemp(tVal);
+    const y = getY(dVal);
     elements.push(
-      `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#ff9436" stroke="#040a16" stroke-width="1.8"><title>${pt.depthMeters}m: ${pt.temperatureC}°C</title></circle>`
+      `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#ff9436" stroke="#040a16" stroke-width="1.8"><title>${dVal}m: ${tVal}°C</title></circle>`
     );
   });
 
@@ -1220,19 +1261,31 @@ function attachChartPointerEvents() {
       lineH.setAttribute("y2", clampedY.toFixed(1));
     }
     if (dotTemp) {
-      dotTemp.style.display = "block";
-      dotTemp.setAttribute("cx", getXTemp(obs.temperatureC).toFixed(1));
-      dotTemp.setAttribute("cy", clampedY.toFixed(1));
+      if (typeof obs.temperatureC === "number" && Number.isFinite(obs.temperatureC)) {
+        dotTemp.style.display = "block";
+        dotTemp.setAttribute("cx", getXTemp(obs.temperatureC).toFixed(1));
+        dotTemp.setAttribute("cy", clampedY.toFixed(1));
+      } else {
+        dotTemp.style.display = "none";
+      }
     }
     if (dotSal) {
-      dotSal.style.display = "block";
-      dotSal.setAttribute("cx", getXSal(obs.salinityPSU).toFixed(1));
-      dotSal.setAttribute("cy", clampedY.toFixed(1));
+      if (typeof obs.salinityPSU === "number" && Number.isFinite(obs.salinityPSU)) {
+        dotSal.style.display = "block";
+        dotSal.setAttribute("cx", getXSal(obs.salinityPSU).toFixed(1));
+        dotSal.setAttribute("cy", clampedY.toFixed(1));
+      } else {
+        dotSal.style.display = "none";
+      }
     }
     if (dotOxy) {
-      dotOxy.style.display = "block";
-      dotOxy.setAttribute("cx", getXOxy(obs.dissolvedOxygenUmolKg).toFixed(1));
-      dotOxy.setAttribute("cy", clampedY.toFixed(1));
+      if (typeof obs.dissolvedOxygenUmolKg === "number" && Number.isFinite(obs.dissolvedOxygenUmolKg)) {
+        dotOxy.style.display = "block";
+        dotOxy.setAttribute("cx", getXOxy(obs.dissolvedOxygenUmolKg).toFixed(1));
+        dotOxy.setAttribute("cy", clampedY.toFixed(1));
+      } else {
+        dotOxy.style.display = "none";
+      }
     }
 
     let layerName = "☀️ Epipelagic (Sunlight)";
@@ -1250,12 +1303,18 @@ function attachChartPointerEvents() {
     }
     if (hudMetrics) {
       hudMetrics.style.display = "flex";
-      if (hudTemp) hudTemp.innerHTML = `🌡 Temp: <strong>${obs.temperatureC.toFixed(1)} °C</strong>`;
-      if (hudSal) hudSal.innerHTML = `💧 Salinity: <strong>${obs.salinityPSU.toFixed(1)} PSU</strong>`;
-      if (hudOxy)
-        hudOxy.innerHTML = `🫧 O₂: <strong>${obs.dissolvedOxygenUmolKg} μmol/kg</strong>`;
-      if (hudChl)
-        hudChl.innerHTML = `🌿 Chl: <strong>${obs.chlorophyllMgM3.toFixed(2)} mg/m³</strong>`;
+      if (hudTemp) {
+        hudTemp.innerHTML = `🌡 Temp: <strong>${typeof obs.temperatureC === "number" && Number.isFinite(obs.temperatureC) ? `${obs.temperatureC.toFixed(1)} °C` : "—"}</strong>`;
+      }
+      if (hudSal) {
+        hudSal.innerHTML = `💧 Salinity: <strong>${typeof obs.salinityPSU === "number" && Number.isFinite(obs.salinityPSU) ? `${obs.salinityPSU.toFixed(1)} PSU` : "—"}</strong>`;
+      }
+      if (hudOxy) {
+        hudOxy.innerHTML = `🫧 O₂: <strong>${typeof obs.dissolvedOxygenUmolKg === "number" && Number.isFinite(obs.dissolvedOxygenUmolKg) ? `${obs.dissolvedOxygenUmolKg} μmol/kg` : "—"}</strong>`;
+      }
+      if (hudChl) {
+        hudChl.innerHTML = `🌿 Chl: <strong>${typeof obs.chlorophyllMgM3 === "number" && Number.isFinite(obs.chlorophyllMgM3) ? `${obs.chlorophyllMgM3.toFixed(2)} mg/m³` : "—"}</strong>`;
+      }
       if (hudZone) {
         hudZone.textContent = layerName;
       }
@@ -1374,7 +1433,7 @@ function populateUIWithFloatData(floatData) {
       floatData.coordinates?.seaSecondary ||
       "Port Blair";
 
-  if (coordsEl && floatData.coordinates) {
+  if (coordsEl && floatData.coordinates?.lat != null && floatData.coordinates?.lon != null) {
     const latStr = `${Math.abs(floatData.coordinates.lat).toFixed(4)}° ${floatData.coordinates.lat >= 0 ? "N" : "S"}`;
     const lonStr = `${Math.abs(floatData.coordinates.lon).toFixed(4)}° ${floatData.coordinates.lon >= 0 ? "E" : "W"}`;
     coordsEl.textContent = `${latStr}, ${lonStr}`;
@@ -1501,7 +1560,8 @@ window.applyTemporalFilter = async function () {
   if (queryBtn) queryBtn.style.opacity = "0.7";
 
   try {
-    const station = currentStation || getStationById("A7");
+    const station = currentStation || getStoredArgoFloat();
+    if (!station) return;
     const updatedData = await oceanDataService.getFloatDetails(station, {
       date: dateVal,
       time: timeVal,
@@ -1540,115 +1600,173 @@ window.queryOceanDataByDateTime = async function (dateStr, timeStr = "12:00") {
   await window.applyTemporalFilter();
 };
 
-// Asynchronously load float metadata & populate right-hand description bar
+// Asynchronously load dynamic selected Argo float metadata & populate UI
 async function initFloatDescription() {
   try {
-  const urlParams = new URLSearchParams(window.location.search);
-  const buoyId = urlParams.get("id") || "A7";
-  const urlLat = urlParams.get("lat");
-  const urlLon = urlParams.get("lon");
-  const urlSea = urlParams.get("sea");
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlId = urlParams.get("id");
+    const urlLat = urlParams.get("lat");
+    const urlLon = urlParams.get("lon");
+    const urlSea = urlParams.get("sea");
 
-  let stationFallback = getStationById(buoyId) || getStationById("A7");
+    const stored = getStoredArgoFloat();
+    let numericWmo = String(urlId || "").replace(/\D/g, "");
+    let resolvedSeed = null;
 
-  // Numeric WMO ids arrive from the globe orbital-dive (e.g. ?id=2902251).
-  // getStationById() falls back to AD07 for unknown ids, so preserve the real
-  // WMO + coordinates explicitly instead of inheriting the fallback's wmoId.
-  const numericWmo = String(buoyId || "").replace(/\D/g, "");
-  const isNumericWmo = numericWmo.length >= 5;
-
-  if (urlLat && urlLon) {
-    const lat = parseFloat(urlLat);
-    const lon = parseFloat(urlLon);
-    currentStation = {
-      ...stationFallback,
-      id: isNumericWmo ? numericWmo : buoyId,
-      code: isNumericWmo ? numericWmo : buoyId,
-      wmoId: isNumericWmo ? numericWmo : (stationFallback.wmoId || numericWmo || "2902351"),
-      lat: Number.isFinite(lat) ? lat : stationFallback.lat,
-      lon: Number.isFinite(lon) ? lon : stationFallback.lon,
-      sea: urlSea || stationFallback.sea,
-      name: `Argo Float ${buoyId}`
-    };
-  } else if (isNumericWmo) {
-    // Direct ?id=<wmo> link without coordinates — keep the WMO, use fallback position
-    currentStation = {
-      ...stationFallback,
-      id: numericWmo,
-      code: numericWmo,
-      wmoId: numericWmo,
-      name: `Argo Float ${numericWmo}`,
-    };
-  } else {
-    currentStation = stationFallback;
-  }
-  let floatData = null;
-  try {
-    floatData = await oceanDataService.getFloatDetails(currentStation);
-  } catch (dataErr) {
-    console.warn("[Ocean] getFloatDetails failed, retrying with default station:", dataErr?.message);
-    currentStation = getStationById("A7");
-    floatData = await oceanDataService.getFloatDetails(currentStation);
-  }
-  populateUIWithFloatData(floatData);
-
-  if (window.oceanStore) {
-    if (isNumericWmo) {
-      await window.oceanStore.getState().selectFloat(numericWmo);
-    } else {
-      const fullInstrumentData = {
-        ...currentStation,
-        name: floatData.buoyName || currentStation?.name || currentStation?.id,
-        sea: floatData.locationPrimary || "Indian Ocean",
-        region: floatData.locationSecondary || "Central Basin",
-        type: floatData.platformType?.toLowerCase().includes("glider") ? "glider" : (floatData.platformType?.toLowerCase().includes("ctd") ? "ctd" : "argo"),
-        platform: floatData.platformType || "APEX Profiling Float",
-        lat: floatData.coordinates?.lat || currentStation?.lat,
-        lon: floatData.coordinates?.lon || currentStation?.lon,
-        depth: floatData.maxDepthMeters || 2000,
-        depthMeters: floatData.maxDepthMeters || 2000,
-        status: (floatData.status || "active").toLowerCase(),
-        telemetry: {
-          temperatureC: floatData.scientificData?.surfaceTempC,
-          salinityPSU: floatData.scientificData?.surfaceSalinityPSU,
-          dissolvedOxygen: floatData.scientificData?.dissolvedOxygenUmolKg,
-          chlorophyll: floatData.scientificData?.chlorophyllMgM3,
-          currentSpeed: floatData.scientificData?.currentSpeedMs,
-          currentDirection: floatData.scientificData?.currentDirection,
-          batteryPct: floatData.mission?.batteryPercent,
-          cycle: floatData.mission?.cycleNumber,
-          status: (floatData.status || "active").toLowerCase(),
-          missionWaypoint: floatData.locationSecondary,
-          vessel: floatData.locationSecondary,
-          sourceLabel: floatData.source,
-          sourceDetails: floatData.sourceDetails,
-        },
-        geoCoordinates: {
-          lat: floatData.coordinates?.lat || currentStation?.lat,
-          lon: floatData.coordinates?.lon || currentStation?.lon,
-        }
+    if (numericWmo.length >= 5) {
+      const parsedLat = urlLat != null ? parseFloat(urlLat) : NaN;
+      const parsedLon = urlLon != null ? parseFloat(urlLon) : NaN;
+      const matchesStored = stored && String(stored.floatId) === numericWmo;
+      resolvedSeed = {
+        ...(matchesStored ? stored : {}),
+        id: numericWmo,
+        code: numericWmo,
+        floatId: numericWmo,
+        wmoId: numericWmo,
+        platformNumber: numericWmo,
+        lat: Number.isFinite(parsedLat) ? parsedLat : (matchesStored ? stored.lat : undefined),
+        lon: Number.isFinite(parsedLon) ? parsedLon : (matchesStored ? stored.lon : undefined),
+        sea: urlSea || (matchesStored ? stored.sea : undefined),
+        name: `Argo Float ${numericWmo}`,
       };
-      window.oceanStore.getState().setActiveInstrument(fullInstrumentData);
+    } else if (stored && stored.floatId) {
+      numericWmo = String(stored.floatId).replace(/\D/g, "") || stored.floatId;
+      resolvedSeed = {
+        ...stored,
+        id: numericWmo,
+        code: numericWmo,
+        floatId: numericWmo,
+        wmoId: numericWmo,
+        platformNumber: numericWmo,
+      };
+    } else {
+      // No ?id= and no stored selection yet: fetch first active Argo float from live /api/fleet
+      try {
+        const res = await fetch("/api/fleet");
+        if (res.ok) {
+          const payload = await res.json();
+          const firstFloat = Array.isArray(payload?.floats) ? payload.floats[0] : null;
+          if (firstFloat?.floatId) {
+            numericWmo = String(firstFloat.floatId);
+            resolvedSeed = {
+              id: numericWmo,
+              code: numericWmo,
+              floatId: numericWmo,
+              wmoId: numericWmo,
+              platformNumber: numericWmo,
+              lat: firstFloat.lat,
+              lon: firstFloat.lon,
+              sea: firstFloat.sea || firstFloat.region || "Indian Ocean",
+              region: firstFloat.region || firstFloat.sea || "Indian Ocean",
+              surfaceTemp: firstFloat.surfaceTemp,
+              surfaceSalinity: firstFloat.surfaceSalinity,
+              cycleNumber: firstFloat.cycleNumber,
+              timestamp: firstFloat.timestamp,
+              name: firstFloat.name || `Argo Float ${numericWmo}`,
+            };
+          }
+        }
+      } catch (_fleetErr) {
+        // Handled below if still null
+      }
     }
-  }
 
-  // Ensure WorkspaceManager opens this instrument card in the right dock
-  const targetInstId = isNumericWmo ? `argo-${numericWmo}` : currentStation.id;
-  if (window.workspaceManager?.openInstrument) {
-    window.workspaceManager.openInstrument(targetInstId);
-  } else if (window.openInstrument) {
-    window.openInstrument(targetInstId);
-  }
+    if (!resolvedSeed) {
+      console.warn("[Ocean] No Argo float selected on globe and /api/fleet returned empty.");
+      applySolarPreset(initialPreset);
+      return;
+    }
 
-  // Apply the initial time of day preset
-  applySolarPreset(initialPreset);
-  } catch (bootErr) {
-    // NEVER let a data failure kill the 3D scene — fall back to default station
-    console.error("[Ocean] initFloatDescription failed, using fallback station:", bootErr);
+    currentStation = resolvedSeed;
+
+    let floatData = null;
     try {
-      currentStation = getStationById("A7");
-      const fallbackData = await oceanDataService.getFloatDetails(currentStation);
-      populateUIWithFloatData(fallbackData);
+      floatData = await oceanDataService.getFloatDetails(currentStation);
+    } catch (dataErr) {
+      console.warn("[Ocean] getFloatDetails failed:", dataErr?.message);
+    }
+
+    // Merge returned coordinates/sea/variables into persisted storage and single-instrument fleet
+    const resolvedLat = floatData?.coordinates?.lat ?? currentStation.lat;
+    const resolvedLon = floatData?.coordinates?.lon ?? currentStation.lon;
+    const resolvedSea = floatData?.locationPrimary || currentStation.sea || "Indian Ocean";
+    const resolvedRegion = floatData?.locationSecondary || currentStation.region || resolvedSea;
+
+    currentStation = {
+      ...currentStation,
+      lat: resolvedLat,
+      lon: resolvedLon,
+      sea: resolvedSea,
+      region: resolvedRegion,
+    };
+
+    const persisted = saveSelectedArgoFloat({
+      floatId: numericWmo,
+      wmoId: numericWmo,
+      name: floatData?.buoyName || currentStation.name || `Argo Float ${numericWmo}`,
+      lat: resolvedLat,
+      lon: resolvedLon,
+      sea: resolvedSea,
+      region: resolvedRegion,
+      surfaceTemp: floatData?.scientificData?.surfaceTempC ?? currentStation.surfaceTemp ?? null,
+      surfaceSalinity: floatData?.scientificData?.surfaceSalinityPSU ?? currentStation.surfaceSalinity ?? null,
+      cycleNumber: floatData?.mission?.cycleNumber ?? currentStation.cycleNumber ?? null,
+      timestamp: floatData?.lastUpdated ?? currentStation.timestamp ?? null,
+      source: floatData?.source || currentStation.source || "INCOIS ERDDAP",
+    });
+
+    const dynamicInst = buildDynamicArgoInstrument({
+      ...(persisted || currentStation),
+      telemetry: {
+        temperatureC: floatData?.scientificData?.surfaceTempC ?? currentStation.surfaceTemp ?? null,
+        salinityPSU: floatData?.scientificData?.surfaceSalinityPSU ?? currentStation.surfaceSalinity ?? null,
+        dissolvedOxygen: floatData?.scientificData?.dissolvedOxygenUmolKg ?? null,
+        chlorophyll: floatData?.scientificData?.chlorophyllMgM3 ?? null,
+        currentSpeed: floatData?.scientificData?.currentSpeedMs ?? null,
+        currentDirection: floatData?.scientificData?.currentDirection ?? null,
+        batteryPct: floatData?.mission?.batteryPercent ?? null,
+        cycle: floatData?.mission?.cycleNumber ?? currentStation.cycleNumber ?? null,
+        status: (floatData?.status || "active").toLowerCase(),
+        sourceLabel: floatData?.source || "INCOIS ERDDAP",
+        sourceDetails: floatData?.sourceDetails || null,
+      },
+    });
+
+    if (dynamicInst) {
+      setDynamicFleet([dynamicInst]);
+      selectedInstrumentId = dynamicInst.id;
+      argoFloat.userData = {
+        isInstrument: true,
+        id: dynamicInst.id,
+        instrumentData: dynamicInst,
+      };
+      interactiveInstrumentsMap.clear();
+      interactiveInstrumentsMap.set(dynamicInst.id, argoFloat);
+      instrumentMeshes.length = 0;
+      instrumentMeshes.push(argoFloat);
+      initFleetSelectorUI();
+    }
+
+    if (floatData) {
+      populateUIWithFloatData(floatData);
+    }
+
+    if (window.oceanStore) {
+      await window.oceanStore.getState().selectFloat(numericWmo);
+    }
+
+    // Ensure WorkspaceManager opens ONLY this dynamic Argo float in the right dock
+    const targetInstId = dynamicInst?.id || `argo-${numericWmo}`;
+    if (window.workspaceManager?.openInstrument) {
+      window.workspaceManager.openInstrument(targetInstId);
+    } else if (window.openInstrument) {
+      window.openInstrument(targetInstId);
+    }
+
+    applySolarPreset(initialPreset);
+  } catch (bootErr) {
+    console.error("[Ocean] initFloatDescription failed:", bootErr);
+    try {
       applySolarPreset(initialPreset);
     } catch (_fatal) { /* scene + animate() below still run */ }
   }
@@ -2141,32 +2259,8 @@ selectionRing.rotation.x = -Math.PI / 2;
 selectionRing.visible = false;
 scene.add(selectionRing);
 
-// CTD Rosette Winch Cable (runs from surface down to CTD station 1)
-const ctdInst1 = DEMO_INSTRUMENTS.find((i) => i.id === "ctd-rosette-01");
-if (ctdInst1) {
-  const cablePoints = [
-    new THREE.Vector3(ctdInst1.position[0], 0.0, ctdInst1.position[2]),
-    new THREE.Vector3(
-      ctdInst1.position[0],
-      ctdInst1.position[1] + 1.6,
-      ctdInst1.position[2]
-    ),
-  ];
-  const cableGeo = new THREE.BufferGeometry().setFromPoints(cablePoints);
-  const cableMat = new THREE.LineBasicMaterial({
-    color: 0x7dd3fc,
-    transparent: true,
-    opacity: 0.45,
-    linewidth: 1.5,
-  });
-  const ctdWinchCable = new THREE.Line(cableGeo, cableMat);
-  ctdWinchCable.name = "ctd_winch_cable";
-  instrumentsFleetGroup.add(ctdWinchCable);
-}
-
-// Spawn Instruments Fleet
+// Register ONLY the active dynamic Argo float in the 3D ocean scene
 DEMO_INSTRUMENTS.forEach((inst) => {
-  // Primary surface Argo float is mapped to existing argoFloat
   if (inst.type === "argo" || (inst.id && String(inst.id).startsWith("argo-"))) {
     argoFloat.userData = {
       isInstrument: true,
@@ -2175,54 +2269,8 @@ DEMO_INSTRUMENTS.forEach((inst) => {
     };
     interactiveInstrumentsMap.set(inst.id, argoFloat);
     instrumentMeshes.push(argoFloat);
-    return;
   }
-
-  // If instrument has depth, compute 3D Y coordinate
-  if (inst.depth !== undefined && inst.position) {
-    const depthRatio = Math.min(1.0, inst.depth / 4000);
-    inst.position[1] = -depthRatio * 90.0;
-  }
-
-  const mesh = createInstrumentObject(inst);
-  instrumentsFleetGroup.add(mesh);
-  interactiveInstrumentsMap.set(inst.id, mesh);
-  instrumentMeshes.push(mesh);
 });
-
-// ============================================================================
-// 6.55. GLIDER SAWTOOTH TRAJECTORY TRAILS (Slocum & Spray)
-// Glowing 3D polyline ribbons showing operational V/W dive & climb cycles
-// ============================================================================
-const slocumGliderMesh = interactiveInstrumentsMap.get("glider-slocum-04");
-let slocumTrail = null;
-if (slocumGliderMesh) {
-  slocumTrail = createGliderSawtoothTrail({
-    color: 0x00f0ff, // Electric cyan glowing trail
-    cycles: 4,
-    wavelength: 5.5,
-    diveAmplitude: 2.2,
-    ribbonWidth: 0.16,
-    heading: [0.85, 0.4],
-  });
-  slocumTrail.position.copy(slocumGliderMesh.position);
-  scene.add(slocumTrail);
-}
-
-const sprayGliderMesh = interactiveInstrumentsMap.get("glider-spray-09");
-let sprayTrail = null;
-if (sprayGliderMesh) {
-  sprayTrail = createGliderSawtoothTrail({
-    color: 0xffd000, // Radiant golden yellow glowing trail
-    cycles: 4,
-    wavelength: 6.8,
-    diveAmplitude: 3.2,
-    ribbonWidth: 0.18,
-    heading: [-0.75, 0.6],
-  });
-  sprayTrail.position.copy(sprayGliderMesh.position);
-  scene.add(sprayTrail);
-}
 
 // ============================================================================
 // 6.56. CURRENT VECTOR PARTICLE STREAM (Horizontal Ocean Current Flow)
@@ -2974,9 +3022,9 @@ function updateTelemetryPanelWithInstrument(inst) {
   if (locSecondaryEl) {
     locSecondaryEl.textContent = inst.region || inst.locationSecondary || inst.telemetry?.missionWaypoint || inst.telemetry?.vessel || "";
   }
-  if (coordsEl && inst.geoCoordinates) {
+  if (coordsEl && inst.geoCoordinates?.lat != null && inst.geoCoordinates?.lon != null) {
     coordsEl.textContent = `${Math.abs(inst.geoCoordinates.lat).toFixed(4)}° ${inst.geoCoordinates.lat >= 0 ? "N" : "S"}, ${Math.abs(inst.geoCoordinates.lon).toFixed(4)}° ${inst.geoCoordinates.lon >= 0 ? "E" : "W"}`;
-  } else if (coordsEl && inst.lat && inst.lon) {
+  } else if (coordsEl && inst.lat != null && inst.lon != null) {
     coordsEl.textContent = `${Math.abs(inst.lat).toFixed(4)}° ${inst.lat >= 0 ? "N" : "S"}, ${Math.abs(inst.lon).toFixed(4)}° ${inst.lon >= 0 ? "E" : "W"}`;
   }
   const tVal = inst.telemetry?.temperatureC ?? inst.temp;
@@ -3028,14 +3076,24 @@ function updateTelemetryPanelWithInstrument(inst) {
   if (model) {
     if (modelSourceEl) modelSourceEl.textContent = model.modelName;
     if (deltaTempEl) {
-      const sign = model.deltaTempC >= 0 ? "+" : "";
-      deltaTempEl.textContent = `${sign}${model.deltaTempC.toFixed(2)} °C`;
-      deltaTempEl.className = `delta-val ${model.deltaTempC >= 0 ? "delta-positive" : "delta-negative"}`;
+      if (typeof model.deltaTempC === "number" && Number.isFinite(model.deltaTempC)) {
+        const sign = model.deltaTempC >= 0 ? "+" : "";
+        deltaTempEl.textContent = `${sign}${model.deltaTempC.toFixed(2)} °C`;
+        deltaTempEl.className = `delta-val ${model.deltaTempC >= 0 ? "delta-positive" : "delta-negative"}`;
+      } else {
+        deltaTempEl.textContent = "--";
+        deltaTempEl.className = "delta-val";
+      }
     }
     if (deltaSalEl) {
-      const sign = model.deltaSalPSU >= 0 ? "+" : "";
-      deltaSalEl.textContent = `${sign}${model.deltaSalPSU.toFixed(2)} PSU`;
-      deltaSalEl.className = `delta-val ${model.deltaSalPSU >= 0 ? "delta-positive" : "delta-negative"}`;
+      if (typeof model.deltaSalPSU === "number" && Number.isFinite(model.deltaSalPSU)) {
+        const sign = model.deltaSalPSU >= 0 ? "+" : "";
+        deltaSalEl.textContent = `${sign}${model.deltaSalPSU.toFixed(2)} PSU`;
+        deltaSalEl.className = `delta-val ${model.deltaSalPSU >= 0 ? "delta-positive" : "delta-negative"}`;
+      } else {
+        deltaSalEl.textContent = "--";
+        deltaSalEl.className = "delta-val";
+      }
     }
     if (deltaTempDetailEl) {
       deltaTempDetailEl.textContent = `Obs: ${model.obsTemp}°C · Model: ${model.modelTemp}°C`;
@@ -3052,8 +3110,8 @@ function updateTelemetryPanelWithInstrument(inst) {
   }
 }
 
-// Focuses and dives camera to an instrument
-let selectedInstrumentId = DEMO_INSTRUMENTS[0]?.id || "argo-2902351";
+// Focuses and dives camera to the selected dynamic Argo instrument
+let selectedInstrumentId = DEMO_INSTRUMENTS[0]?.id || "";
 const cameraTargetLookAt = new THREE.Vector3(0, -0.2, 1.5);
 const cameraTargetPosition = new THREE.Vector3(3.8, 2.2, 5.2);
 let isCameraLerping = false;
@@ -3275,49 +3333,18 @@ window.setOceanDepth = function (ratio) {
     window.updateLiveDepthData(depthMeters);
   }
 
-  // 1. DIVE DYNAMICS FOR ACTIVE INSTRUMENT & CAMERA:
-  // Move whichever instrument is currently selected (Slocum Glider, CTD Rosette, or Argo Float)
+  // 1. DIVE DYNAMICS FOR ACTIVE DYNAMIC ARGO FLOAT & CAMERA:
   const baseDepth = 95.0;
   const maxUnderwaterDepth = baseDepth * (OCEAN_STATE.verticalExaggeration || 1.0);
   const currentDiveY = -ratio * maxUnderwaterDepth;
 
-  const isSlocum = selectedInstrumentId === "glider-slocum-04";
-  const isCtd = selectedInstrumentId === "ctd-rosette-01";
-  const isArgo = !isSlocum && !isCtd;
-
-  let activeTargetX = ARGO_FLOAT_CONFIG.x;
-  let activeTargetZ = ARGO_FLOAT_CONFIG.z;
+  argoDiveRatio = ratio;
+  argoDiveY = currentDiveY;
+  argoFloat.position.y = currentDiveY;
+  argoFloat.visible = true;
+  let activeTargetX = argoFloat.position.x;
+  let activeTargetZ = argoFloat.position.z;
   let activeTargetY = currentDiveY;
-
-  if (isSlocum) {
-    const gliderSlocum = interactiveInstrumentsMap.get("glider-slocum-04");
-    if (gliderSlocum) {
-      gliderSlocum.position.y = currentDiveY;
-      activeTargetX = gliderSlocum.position.x;
-      activeTargetZ = gliderSlocum.position.z;
-      activeTargetY = currentDiveY;
-      if (slocumTrail && slocumTrail.userData?.update) {
-        slocumTrail.userData.update(clock ? clock.getElapsedTime() : 0, gliderSlocum.position);
-      }
-    }
-  } else if (isCtd) {
-    const ctdRosette = interactiveInstrumentsMap.get("ctd-rosette-01");
-    if (ctdRosette) {
-      ctdRosette.position.y = currentDiveY;
-      activeTargetX = ctdRosette.position.x;
-      activeTargetZ = ctdRosette.position.z;
-      activeTargetY = currentDiveY;
-    }
-  } else {
-    // Argo Float
-    argoDiveRatio = ratio;
-    argoDiveY = currentDiveY;
-    argoFloat.position.y = currentDiveY;
-    argoFloat.visible = true;
-    activeTargetX = argoFloat.position.x;
-    activeTargetZ = argoFloat.position.z;
-    activeTargetY = currentDiveY;
-  }
 
   // Camera follows the active device down into the water column
   let targetCamY;
@@ -3565,12 +3592,14 @@ function animate() {
   }
 
 
-  // 2. Realistic Floating, Diving & Bobbing Effect for APEX Argo Float
-  // Strictly reads ONLY its own depth from store.instruments['argo-2902351']
+  // 2. Realistic Floating, Diving & Bobbing Effect for active dynamic APEX Argo Float
   if (argoFloat.visible) {
     const store = window.oceanStore?.getState ? window.oceanStore.getState() : null;
-    const activeArgoId = DEMO_INSTRUMENTS[0]?.id || 'argo-2902351';
-    const argoDepth = store?.instruments?.[activeArgoId]?.depth ?? store?.instruments?.['argo-2902351']?.depth ?? 15;
+    const activeArgoId = store?.activeInstrument?.id || DEMO_INSTRUMENTS[0]?.id;
+    const argoDepth =
+      (activeArgoId && store?.instruments?.[activeArgoId]?.depth) ??
+      store?.activeInstrumentDepth ??
+      15;
     const argoRatio = argoDepth / 4000.0;
     const maxArgoDepth = 95.0 * (OCEAN_STATE.verticalExaggeration || 1.0);
     const isolatedArgoDiveY = -argoRatio * maxArgoDepth;
@@ -3625,103 +3654,9 @@ function animate() {
     marineSnowMat.uniforms.uTime.value = elapsedTime;
   }
 
-  // 6. Animate Ocean Instruments Fleet (Gliders sawtooth flight, CTD swaying, beacons pulsing)
-  const gliderSlocum = interactiveInstrumentsMap.get("glider-slocum-04");
-  if (gliderSlocum) {
-    const isSlocumActive = selectedInstrumentId === "glider-slocum-04";
-    const store = window.oceanStore?.getState ? window.oceanStore.getState() : null;
-
-    if (isSlocumActive && store) {
-      // 1. Target Depth (Y): from isolated instruments['glider-slocum-04'].depth
-      const gliderData = store.instruments?.['glider-slocum-04'] || {};
-      const currentDepthVal = gliderData.depth ?? store.activeInstrumentDepth ?? 190;
-      const targetY = -Math.min(95, (currentDepthVal / 4000.0) * 90.0 * (OCEAN_STATE.verticalExaggeration || 1.0));
-
-      // 2. Target Horizontal Position: from isolated instruments['glider-slocum-04'].transectDistance
-      const horizontalKm = gliderData.transectDistance ?? store.activeInstrumentHorizontal ?? 25;
-      const targetX = 7.2 + (horizontalKm - 25) * 0.75;
-      const targetZ = -3.0 + (horizontalKm - 25) * 0.35;
-
-      // 3. Move Slocum Glider immediately with high responsiveness
-      gliderSlocum.position.y = THREE.MathUtils.lerp(gliderSlocum.position.y, targetY, 0.22);
-      gliderSlocum.position.x = THREE.MathUtils.lerp(gliderSlocum.position.x, targetX, 0.22);
-      gliderSlocum.position.z = THREE.MathUtils.lerp(gliderSlocum.position.z, targetZ, 0.22);
-
-      // 4. Hydrodynamic Pitch & Roll Kinematics (-15° dive / +15° climb)
-      const verticalDelta = targetY - gliderSlocum.position.y;
-      const targetPitch = verticalDelta < -0.04 ? 0.2618 : (verticalDelta > 0.04 ? -0.2618 : 0);
-      gliderSlocum.rotation.x = THREE.MathUtils.lerp(gliderSlocum.rotation.x, targetPitch, 0.12);
-      gliderSlocum.rotation.z = Math.sin(elapsedTime * 0.8) * 0.03;
-
-      // 5. Smooth Character Possession Chase Camera
-      // Allows user to visibly see the glider model translate across the screen and dive,
-      // while the camera smoothly follows and preserves the user's orbital view!
-      if (!isCameraLerping) {
-        const targetLookAt = new THREE.Vector3(
-          gliderSlocum.position.x,
-          gliderSlocum.position.y + 0.6,
-          gliderSlocum.position.z
-        );
-        controls.target.lerp(targetLookAt, 0.08);
-
-        const currentCamOffset = camera.position.clone().sub(controls.target);
-        if (currentCamOffset.length() < 3.5 || currentCamOffset.length() > 22.0) {
-          currentCamOffset.set(3.8, 2.4, 5.2);
-        }
-        const desiredCamPos = controls.target.clone().add(currentCamOffset);
-        camera.position.lerp(desiredCamPos, 0.08);
-      }
-    } else {
-      // Idle Slocum glider sawtooth kinematics: undulates with realistic pitch angle
-      const slocumBaseY = -4.5;
-      const slocumDive = Math.sin(elapsedTime * 0.4) * 1.5;
-      const slocumPitch = Math.cos(elapsedTime * 0.4) * 0.16;
-      gliderSlocum.position.x = 7.2 + Math.sin(elapsedTime * 0.25) * 1.8;
-      gliderSlocum.position.y = slocumBaseY + slocumDive;
-      gliderSlocum.position.z = -3.0 + Math.cos(elapsedTime * 0.25) * 1.8;
-      gliderSlocum.rotation.x = slocumPitch;
-      gliderSlocum.rotation.z = Math.sin(elapsedTime * 0.5) * 0.08;
-    }
-
-    // Update glowing sawtooth trajectory ribbon tracking behind Slocum
-    if (slocumTrail && slocumTrail.userData?.update) {
-      slocumTrail.userData.update(elapsedTime, gliderSlocum.position);
-    }
-  }
-
-  const gliderSpray = interactiveInstrumentsMap.get("glider-spray-09");
-  if (gliderSpray) {
-    // Spray glider deep mesopelagic sawtooth flight kinematics
-    const sprayBaseY = -14.2;
-    const sprayDive = Math.sin(elapsedTime * 0.3) * 2.0;
-    const sprayPitch = -Math.cos(elapsedTime * 0.3) * 0.14;
-    gliderSpray.position.x = -7.8 + Math.cos(elapsedTime * 0.2) * 1.8;
-    gliderSpray.position.y = sprayBaseY + sprayDive;
-    gliderSpray.position.z = 4.0 + Math.sin(elapsedTime * 0.2) * 1.8;
-    gliderSpray.rotation.x = sprayPitch;
-    gliderSpray.rotation.z = -Math.sin(elapsedTime * 0.4) * 0.06;
-
-    // Update glowing sawtooth trajectory ribbon tracking behind Spray
-    if (sprayTrail && sprayTrail.userData?.update) {
-      sprayTrail.userData.update(elapsedTime, gliderSpray.position);
-    }
-  }
-
   // 6.5. Animate Current Vector Particle Stream (Drifting horizontally along current direction)
   if (currentVectorStream && currentVectorStream.userData?.update) {
     currentVectorStream.userData.update(0.016, activeCurrentSpeed);
-  }
-
-  const ctdRosette = interactiveInstrumentsMap.get("ctd-rosette-01");
-  if (ctdRosette) {
-    // Gentle yaw rotation and current sway on the winch wire
-    ctdRosette.rotation.y = Math.sin(elapsedTime * 0.4) * 0.18;
-    ctdRosette.position.y = -28.5 + Math.sin(elapsedTime * 0.8) * 0.08;
-  }
-
-  const ctdMoored = interactiveInstrumentsMap.get("ctd-rosette-02");
-  if (ctdMoored) {
-    ctdMoored.rotation.y = Math.sin(elapsedTime * 0.2) * 0.05;
   }
 
   if (selectionRing && selectionRing.visible) {
