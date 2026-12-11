@@ -4,6 +4,7 @@ import { FleetBar } from './FleetBar.jsx';
 import { DEMO_INSTRUMENTS } from './instruments.js';
 import { useOceanStore, selectModelComparison } from './useOceanStore.js';
 import { SideBySideValidationPanel } from './components/SideBySideValidationPanel.jsx';
+import { HazardPredictorsPanel } from './components/HazardPredictorsPanel.jsx';
 import { useComparisonStore } from './useComparisonStore.js';
 import { getProfileAtDepth, interpolateProfileField } from '../services/argoService.js';
 import {
@@ -2773,8 +2774,9 @@ export function WorkspaceManager({ instruments = [] }) {
   const [isBigBoxMinimized, setIsBigBoxMinimized] = useState(false);
   const [bigBoxWidth, setBigBoxWidth] = useState(370);
   const [isDragOverDock, setIsDragOverDock] = useState(false);
-  // Mode: 'telemetry' (Sector Fleet Cards) or 'validation' (Side-by-Side Model vs Observation)
+  // Mode: 'telemetry' (Sector Fleet Cards), 'validation' (Side-by-Side), or 'hazards' (Cyclone & Volcano Calculators)
   const [dockMode, setDockMode] = useState('telemetry');
+  const [predictorTab, setPredictorTab] = useState('cyclone');
 
   // Sync Big Box width to CSS custom property for layout calculation
   useEffect(() => {
@@ -3025,6 +3027,12 @@ export function WorkspaceManager({ instruments = [] }) {
     window.openFleetTelemetry = () => {
       setDockMode('telemetry');
     };
+    window.openHazardPredictors = (tab = 'cyclone') => {
+      setPredictorTab(tab);
+      setIsBigBoxMinimized(false);
+      setBigBoxWidth((prev) => Math.max(prev, 540));
+      setDockMode('hazards');
+    };
   }, [openInstrument, focusWindow, closeWindow, windows.length]);
 
   return (
@@ -3122,7 +3130,36 @@ export function WorkspaceManager({ instruments = [] }) {
               title="Side-by-Side Model vs Observation Validation Panel"
             >
               <span>⚖️</span>
-              <span>Model vs Obs (Side-by-Side Δ)</span>
+              <span>Model vs Obs</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDockMode('hazards');
+                if (bigBoxWidth < 520) {
+                  setBigBoxWidth(540);
+                }
+              }}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                background: dockMode === 'hazards' ? 'linear-gradient(135deg, rgba(251, 146, 60, 0.28), rgba(0, 229, 255, 0.16))' : 'rgba(255, 255, 255, 0.04)',
+                border: dockMode === 'hazards' ? '1px solid #fb923c' : '1px solid rgba(255, 255, 255, 0.1)',
+                color: dockMode === 'hazards' ? '#fdba74' : '#94a3b8',
+                borderRadius: '6px',
+                padding: '4px 8px',
+                fontSize: '0.7rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+                transition: 'all 0.15s ease',
+              }}
+              title="Cyclone & Volcano Precision Predictors"
+            >
+              <span>🌀</span>
+              <span>Cyclone &amp; Volcano</span>
             </button>
           </div>
 
@@ -3173,11 +3210,15 @@ export function WorkspaceManager({ instruments = [] }) {
           </div>
         )}
 
-        {/* Panel Content: Side-by-Side Validation OR Docked Telemetry Subcards */}
+        {/* Panel Content: Side-by-Side Validation, Hazard Predictors, OR Docked Telemetry Subcards */}
         {!isBigBoxMinimized && (
           dockMode === 'validation' ? (
             <div style={{ flex: 1, minHeight: 0, overflow: 'visible', display: 'flex', flexDirection: 'column' }}>
               <SideBySideValidationPanel onClose={() => setDockMode('telemetry')} />
+            </div>
+          ) : dockMode === 'hazards' ? (
+            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+              <HazardPredictorsPanel key={predictorTab} initialTab={predictorTab} />
             </div>
           ) : (
             <div className="fleet-dock-scroll overflow-visible z-[100]">

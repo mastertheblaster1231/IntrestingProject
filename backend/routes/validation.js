@@ -10,6 +10,16 @@ import {
   predictCurrentSpeed,
   warmupAiPredictor,
 } from '../services/aiPredictor.js';
+import {
+  VOLCANO_CATALOG,
+  buildCycloneInputsFromArgoProfile,
+  calculateCyclonePrediction,
+  calculateVolcanoPrediction,
+  extractAbyssalPlumeFromProfile,
+  fetchLiveAtmosphere,
+  fetchNearbySeismicity,
+  findNearestVolcano,
+} from '../services/hazardPredictors.js';
 import { round } from '../services/sanitize.js';
 
 dotenv.config();
@@ -711,6 +721,135 @@ router.get('/currents', async (req, res) => {
           : undefined,
     });
   }
+});
+
+// ---- 7. CYCLONE & VOLCANO HAZARD PREDICTORS (Physics Calculators) ---------
+/**
+ * Cyclone Predictor & TCHP/MPI/GPI Calculator.
+ * Auto-hydrates SST, D26, D20, salinity stratification, and integrated TCHP
+ * from a live Argo float profile when platform_number is provided.
+ */
+router.get('/hazards/cyclone', async (req, res) => {
+  const pid = String(req.query.platform_number || req.query.floatId || '')
+    .replace(/^argo-/i, '')
+    .trim();
+
+  const numOpt = (q) => {
+    if (req.query[q] === undefined || req.query[q] === '') return undefined;
+    const v = parseFloat(req.query[q]);
+    return Number.isFinite(v) ? v : undefined;
+  };
+
+  let argoDerived = null;
+  let profileTime = null;
+  if (pid) {
+    try {
+      const p = await fetchCoreProfile(pid);
+      argoDerived = buildCycloneInputsFromArgoProfile(p);
+      profileTime = p.time;
+    } catch (_) {
+      // Allow manual/override calculator inputs even if float unavailable
+    }
+  }
+
+  const targetLat = numOpt('lat') ?? argoDerived?.lat ?? 12.0;
+  const targetLon = numOpt('lon') ?? argoDerived?.lon ?? 85.0;
+  const atmo = await fetchLiveAtmosphere({ lat: targetLat, lon: targetLon });
+
+  const prediction = calculateCyclonePrediction({
+    sst: numOpt('sst') ?? argoDerived?.sst ?? 29.0,
+    d26: numOpt('d26') ?? argoDerived?.d26 ?? 75,
+    d20: numOpt('d20') ?? argoDerived?.d20 ?? 135,
+    tchp: numOpt('tchp') ?? argoDerived?.tchp ?? null,
+    salinitySfc: numOpt('salinity_sfc') ?? argoDerived?.salinitySfc ?? 33.8,
+    salinity50: numOpt('salinity_50') ?? argoDerived?.salinity50 ?? 34.6,
+    lat: targetLat,
+    lon: targetLon,
+    rh600: numOpt('rh600') ?? (atmo.live ? atmo.rh600Pct : 72),
+    windShear: numOpt('wind_shear') ?? (atmo.live ? atmo.windShearMs : 9.0),
+    outflowTempC: numOpt('outflow_temp') ?? (atmo.live ? atmo.outflowTemp100hPaC : -73),
+    envPressureHpa: numOpt('p_env') ?? (atmo.live ? atmo.pressureMslHpa : 1008),
+  });
+
+  res.json({
+    platform_number: pid || null,
+    hydrated_from_argo: Boolean(argoDerived),
+    hydrated_from_atmosphere: Boolean(atmo.live),
+    profile_time: profileTime,
+    atmosphere: atmo,
+    fetched_at: new Date().toISOString(),
+    ...prediction,
+  });
+});
+
+/**
+ * Volcano, Mogi Deformation, Hydrostatic Explosivity & Tsunami ETA Predictor.
+ * Combines Indian Ocean volcano catalog + live USGS seismicity + Argo abyssal plume.
+ */
+router.get('/hazards/volcano', async (req, res) => {
+  const numOpt = (q) => {
+    if (req.query[q] === undefined || req.query[q] === '') return undefined;
+    const v = parseFloat(req.query[q]);
+    return Number.isFinite(v) ? v : undefined;
+  };
+
+  const pid = String(req.query.platform_number || req.query.floatId || '')
+    .replace(/^argo-/i, '')
+    .trim();
+
+  let obsLat = numOpt('lat');
+  let obsLon = numOpt('lon');
+  let argoPlume = {
+    available: false,
+    deepestDepthM: null,
+    deepestTempC: null,
+    expectedBaselineTempC: null,
+    abyssalTempAnomalyC: 0,
+    thermalPlumeStatus: 'No Argo profile attached',
+  };
+
+  if (pid) {
+    try {
+      const p = await fetchCoreProfile(pid);
+      obsLat = obsLat ?? p.lat;
+      obsLon = obsLon ?? p.lon;
+      argoPlume = extractAbyssalPlumeFromProfile(p);
+    } catch (_) {
+      // Optional float enrichment
+    }
+  }
+
+  const volcanoId = req.query.volcano_id ? String(req.query.volcano_id).trim() : null;
+  const targetVolc =
+    (volcanoId && VOLCANO_CATALOG.find((v) => v.id === volcanoId)) ||
+    findNearestVolcano(obsLat ?? 12.278, obsLon ?? 93.858);
+
+  const seismic = await fetchNearbySeismicity(targetVolc.lat, targetVolc.lon, 400, 30);
+
+  const prediction = calculateVolcanoPrediction({
+    volcanoId: targetVolc.id,
+    lat: targetVolc.lat,
+    lon: targetVolc.lon,
+    observerLat: obsLat ?? targetVolc.lat,
+    observerLon: obsLon ?? targetVolc.lon,
+    vtQuakesPerDay: numOpt('vt_quakes') ?? (seismic.live ? seismic.quakesPerDay : 6),
+    maxMagnitude: numOpt('max_mag') ?? (seismic.live && seismic.maxMagnitude != null ? seismic.maxMagnitude : 2.5),
+    upliftCm: numOpt('uplift_cm') ?? 4.5,
+    tiltUrad: numOpt('tilt_urad') ?? 12.0,
+    chamberDepthKm: numOpt('chamber_km') ?? 4.5,
+    so2FluxTonnesDay: numOpt('so2_flux') ?? (targetVolc.baselineAlert === 'WATCH' ? 850 : targetVolc.baselineAlert === 'ADVISORY' ? 350 : 120),
+    abyssalTempAnomalyC: numOpt('abyssal_dt') ?? argoPlume.abyssalTempAnomalyC ?? 0,
+    ventDepthM: numOpt('vent_depth'),
+    oceanDepthM: numOpt('ocean_depth'),
+  });
+
+  res.json({
+    catalog: VOLCANO_CATALOG,
+    seismicity: seismic,
+    argo_plume: argoPlume,
+    fetched_at: new Date().toISOString(),
+    ...prediction,
+  });
 });
 
 export default router;

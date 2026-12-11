@@ -187,6 +187,35 @@ export function TopNavbar() {
 
 
 
+        {/* Quick Hazard Predictors Launchers */}
+        <button
+          type="button"
+          className="nav-environment-btn"
+          onClick={() => window.openHazardPredictors && window.openHazardPredictors('cyclone')}
+          title="Open Cyclone Predictor (TCHP, Emanuel MPI & GPI Calculators)"
+          style={{ borderColor: 'rgba(0, 229, 255, 0.4)' }}
+        >
+          <span style={{ fontSize: '0.95rem' }}>🌀</span>
+          <div style={{ textAlign: 'left', lineHeight: 1.1 }}>
+            <div style={{ fontSize: '0.52rem', color: 'var(--text-muted)' }}>Predictor</div>
+            <div style={{ fontSize: '0.64rem', color: '#00f0ff', fontWeight: 700 }}>Cyclone</div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          className="nav-environment-btn"
+          onClick={() => window.openHazardPredictors && window.openHazardPredictors('volcano')}
+          title="Open Volcano, Mogi Deformation & Tsunami Predictor"
+          style={{ borderColor: 'rgba(251, 146, 60, 0.45)' }}
+        >
+          <span style={{ fontSize: '0.95rem' }}>🌋</span>
+          <div style={{ textAlign: 'left', lineHeight: 1.1 }}>
+            <div style={{ fontSize: '0.52rem', color: 'var(--text-muted)' }}>Predictor</div>
+            <div style={{ fontSize: '0.64rem', color: '#fdba74', fontWeight: 700 }}>Volcano</div>
+          </div>
+        </button>
+
         {/* Environment Cycle Button */}
         <button
           className="nav-environment-btn"
