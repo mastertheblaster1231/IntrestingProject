@@ -43,6 +43,7 @@ const MODEL_DIMENSIONS = (process.env.MODEL_DIMENSIONS || 'time,ZAX,latitude,lon
   .filter(Boolean);
 
 const modelCache = createCache(15 * 60 * 1000);
+let _latestModelTimeMs = null;
 
 function parseVariableMap(raw) {
   const map = {};
@@ -101,7 +102,11 @@ export async function fetchModelPoint({ lat, lon, depth = 0, time = null } = {})
     };
   }
 
-  const stamp = time || 'last';
+  const requestedMs = time ? new Date(time).getTime() : NaN;
+  const stamp =
+    !time || (Number.isFinite(_latestModelTimeMs) && Number.isFinite(requestedMs) && requestedMs > _latestModelTimeMs)
+      ? 'last'
+      : time;
   const key = `model:${MODEL_DATASET_ID}:${lat}:${lon}:${depth}:${stamp}`;
 
   return modelCache.wrap(key, async () => {
@@ -109,49 +114,62 @@ export async function fetchModelPoint({ lat, lon, depth = 0, time = null } = {})
     const variables = {};
     const errors = [];
 
-    for (const [canonical, actual] of Object.entries(MODEL_VARIABLE_MAP)) {
-      try {
-        const buildRanges = (tVal) =>
-          MODEL_DIMENSIONS.map((dim) => {
-            if (dim === 'time') return [tVal];
-            if (dim === 'depth' || dim === 'altitude' || dim === 'LEV' || dim === 'ZAX') return [depth];
-            if (dim === 'latitude' || dim === 'lat') return [lat];
-            if (dim === 'longitude' || dim === 'lon') return [lon];
-            return [0];
-          });
+    const buildRanges = (tVal) =>
+      MODEL_DIMENSIONS.map((dim) => {
+        if (dim === 'time') return [tVal];
+        if (dim === 'depth' || dim === 'altitude' || dim === 'LEV' || dim === 'ZAX') return [depth];
+        if (dim === 'latitude' || dim === 'lat') return [lat];
+        if (dim === 'longitude' || dim === 'lon') return [lon];
+        return [0];
+      });
 
-        let url = buildGridUrl(base, actual, buildRanges(stamp));
-        let rows = [];
+    await Promise.all(
+      Object.entries(MODEL_VARIABLE_MAP).map(async ([canonical, actual]) => {
         try {
-          rows = parseTable(await fetchErddapJson(url, { timeoutMs: 20000 }));
-          // fetchErddapJson turns 404 "no matching results" into [] without throwing;
-          // fall back to the latest available grid ('last') when the float's date is newer than the model coverage.
-          if (rows.length === 0 && stamp !== 'last') {
-            const fallbackUrl = buildGridUrl(base, actual, buildRanges('last'));
-            rows = parseTable(await fetchErddapJson(fallbackUrl, { timeoutMs: 20000 }));
+          const url = buildGridUrl(base, actual, buildRanges(stamp));
+          let rows = [];
+          try {
+            rows = parseTable(await fetchErddapJson(url, { timeoutMs: 20000 }));
+            if (rows.length === 0 && stamp !== 'last') {
+              const fallbackUrl = buildGridUrl(base, actual, buildRanges('last'));
+              rows = parseTable(await fetchErddapJson(fallbackUrl, { timeoutMs: 20000 }));
+              if (rows[0]?.time) {
+                const ms = new Date(rows[0].time).getTime();
+                if (Number.isFinite(ms)) _latestModelTimeMs = ms;
+              }
+            }
+          } catch (fetchErr) {
+            if (stamp !== 'last') {
+              const fallbackUrl = buildGridUrl(base, actual, buildRanges('last'));
+              rows = parseTable(await fetchErddapJson(fallbackUrl, { timeoutMs: 20000 }));
+              if (rows[0]?.time) {
+                const ms = new Date(rows[0].time).getTime();
+                if (Number.isFinite(ms)) _latestModelTimeMs = ms;
+              }
+            } else {
+              throw fetchErr;
+            }
           }
-        } catch (fetchErr) {
-          // If a specific timestamp is outside coverage, query the latest available grid ('last')
-          if (stamp !== 'last') {
-            const fallbackUrl = buildGridUrl(base, actual, buildRanges('last'));
-            rows = parseTable(await fetchErddapJson(fallbackUrl, { timeoutMs: 20000 }));
-          } else {
-            throw fetchErr;
+
+          if (rows.length === 0) {
+            errors.push(`${canonical}: no grid cell at that position`);
+            return;
           }
-        }
 
-        if (rows.length === 0) {
-          errors.push(`${canonical}: no grid cell at that position`);
-          continue;
+          const value = sanitize(canonical, rows[0][actual]);
+          variables[canonical] = value === null ? null : round(value, 3);
+          if (rows[0].time) {
+            variables[`${canonical}_time`] = rows[0].time;
+            if (stamp === 'last') {
+              const ms = new Date(rows[0].time).getTime();
+              if (Number.isFinite(ms)) _latestModelTimeMs = ms;
+            }
+          }
+        } catch (err) {
+          errors.push(`${canonical}: ${err.message}`);
         }
-
-        const value = sanitize(canonical, rows[0][actual]);
-        variables[canonical] = value === null ? null : round(value, 3);
-        if (rows[0].time) variables[`${canonical}_time`] = rows[0].time;
-      } catch (err) {
-        errors.push(`${canonical}: ${err.message}`);
-      }
-    }
+      })
+    );
 
     const gotSomething = Object.values(variables).some((v) => typeof v === 'number');
 

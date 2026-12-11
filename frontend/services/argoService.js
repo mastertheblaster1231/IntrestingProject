@@ -67,23 +67,29 @@ const _sessionCache = new Map(); // key: platformNumber string -> ArgoProfile ob
  * @property {number} temperature   In-situ temperature in degrees C
  * @property {number} salinity      Practical salinity in PSU
  */
-export async function fetchLiveArgoProfile(platformNumber) {
+export async function fetchLiveArgoProfile(platformNumber, options = {}) {
   const id = String(platformNumber).replace(/^argo-/i, ""); // strip "argo-" prefix if present
+  let atTime = null;
+  if (options?.time) {
+    const parsed = new Date(options.time);
+    if (!Number.isNaN(parsed.getTime())) atTime = parsed.toISOString();
+  }
+  const cacheKey = atTime ? `${id}@${atTime}` : id;
 
   // 1. Check in-memory session cache first (avoids redundant network calls)
-  if (_sessionCache.has(id)) {
-    console.info(`[argoService] Cache HIT for float #${id}`);
-    return _sessionCache.get(id);
+  if (_sessionCache.has(cacheKey)) {
+    console.info(`[argoService] Cache HIT for float #${cacheKey}`);
+    return _sessionCache.get(cacheKey);
   }
 
   console.info(
-    `[argoService] Fetching live ERDDAP profile for Argo float #${id}...`,
+    `[argoService] Fetching live ERDDAP profile for Argo float #${id}${atTime ? ` at ${atTime}` : ''}...`,
   );
 
   try {
     // 2. Attempt live ERDDAP fetch with an AbortController timeout
-    const profile = await _fetchFromERDDAP(id);
-    _sessionCache.set(id, profile); // warm the session cache on success
+    const profile = await _fetchFromERDDAP(id, atTime);
+    _sessionCache.set(cacheKey, profile); // warm the session cache on success
     return profile;
   } catch (networkError) {
     // 3. OFFLINE FAIL-SAFE — triggered on any of:
@@ -122,12 +128,13 @@ export async function fetchLiveArgoProfile(platformNumber) {
  * @returns {Promise<ArgoProfile>}
  * @throws {Error} on any network or parse failure
  */
-async function _fetchFromERDDAP(id) {
+async function _fetchFromERDDAP(id, atTime = null) {
   const controller = new AbortController();
   const timeoutHandle = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
-    const url = apiUrl(`/api/profile/${encodeURIComponent(id)}`);
+    const timeQs = atTime ? `?time=${encodeURIComponent(atTime)}` : '';
+    const url = apiUrl(`/api/profile/${encodeURIComponent(id)}${timeQs}`);
     console.info(`[argoService] Fetching backend profile for float #${id} from ${url}`);
     
     const response = await fetch(url, { signal: controller.signal });
@@ -169,6 +176,7 @@ async function _fetchFromERDDAP(id) {
       cycleNumber: json.cycle_number ?? null,
       bgc: json.bgc ?? null,
       rawPhysics: json.physics ?? null,
+      verification: json.verification ?? null,
     };
   } finally {
     clearTimeout(timeoutHandle);

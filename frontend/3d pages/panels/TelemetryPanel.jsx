@@ -33,10 +33,16 @@ export function TelemetryPanel() {
     (state) => state.activeInstrumentHorizontal,
   );
   const selectedTimestamp = useOceanStore((state) => state.selectedTimestamp);
-  const comparedInstruments = useOceanStore(
-    (state) =>
-      state.comparedInstruments || ["argo-2902351", "glider-slocum-04"],
+  const fleet = useOceanStore((state) => state.fleet);
+  const rawComparedInstruments = useOceanStore(
+    (state) => state.comparedInstruments,
   );
+  const comparedInstruments = useMemo(() => {
+    if (rawComparedInstruments && rawComparedInstruments.length > 0) {
+      return rawComparedInstruments;
+    }
+    return activeInstrument?.id ? [activeInstrument.id] : [];
+  }, [rawComparedInstruments, activeInstrument?.id]);
   const toggleComparedInstrument = useOceanStore(
     (state) => state.toggleComparedInstrument,
   );
@@ -708,11 +714,16 @@ export function TelemetryPanel() {
               >
                 Compare:
               </span>
-              {[
-                { id: "argo-2902351", label: "Argo #2902351" },
-                { id: "glider-slocum-04", label: "Slocum Glider" },
-                { id: "ctd-rosette-01", label: "CTD Rosette" },
-              ].map(({ id, label }) => {
+              {(fleet && fleet.length > 0
+                ? fleet
+                : activeInstrument
+                  ? [activeInstrument]
+                  : []
+              ).map((inst) => {
+                const id = inst.id;
+                const label =
+                  inst.name ||
+                  `Argo #${inst.floatId || String(id).replace(/^argo-/i, "")}`;
                 const isSelected = comparedInstruments.includes(id);
                 return (
                   <button
@@ -805,8 +816,9 @@ export function TelemetryPanel() {
             <span
               style={{ fontFamily: "Space Mono, monospace", color: "#00f0ff" }}
             >
-              {(activeInstrument.lat ?? 11.6).toFixed(4)}°N,{" "}
-              {(activeInstrument.lon ?? 92.5).toFixed(4)}°E
+              {activeInstrument.lat != null && activeInstrument.lon != null
+                ? `${activeInstrument.lat.toFixed(4)}°N, ${activeInstrument.lon.toFixed(4)}°E`
+                : "—"}
             </span>
           </div>
           <div

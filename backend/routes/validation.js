@@ -92,22 +92,58 @@ router.get('/fleet', async (req, res) => {
   }
 });
 
+function buildVerificationLinks({ pid, cycleNumber, observedTime, modelTime, nearestBgcPid }) {
+  const safePid = encodeURIComponent(`"${pid}"`);
+  const cycleFilter = cycleNumber != null ? `&cycle_number=${encodeURIComponent(cycleNumber)}` : '';
+  const timeStart = observedTime
+    ? new Date(new Date(observedTime).getTime() - 48 * 3600000).toISOString().slice(0, 19) + 'Z'
+    : 'now-60days';
+  const queryFields = 'platform_number,cycle_number,time,latitude,longitude,pres,temp,psal,temp_qc,psal_qc';
+  const ifremerBase = 'https://erddap.ifremer.fr/erddap/tabledap/ArgoFloats';
+  const ifremerConstraints = `?${queryFields}&platform_number=${safePid}${cycleFilter}&time%3E=${encodeURIComponent(timeStart)}&orderBy(%22pres%22)`;
+
+  return {
+    observed_source: 'IFREMER Argo GDAC (Official Live ERDDAP)',
+    observed_time: observedTime || null,
+    cycle_number: cycleNumber ?? null,
+    model_source: 'INCOIS ERDDAP (incois_argo_10d_VAM)',
+    model_time: modelTime || null,
+    ifremer_erddap_html: `${ifremerBase}.htmlTable${ifremerConstraints}`,
+    ifremer_erddap_json: `${ifremerBase}.json${ifremerConstraints}`,
+    incois_erddap_html: 'https://erddap.incois.gov.in/erddap/griddap/incois_argo_10d_VAM.html',
+    noaa_currents_html: 'https://coastwatch.noaa.gov/erddap/griddap/noaacwBLENDEDNRTcurrentsDaily.html',
+    nearest_bgc_erddap_html: nearestBgcPid
+      ? `https://erddap.ifremer.fr/erddap/tabledap/ArgoFloats-synthetic-BGC.htmlTable?platform_number,cycle_number,time,pres,temp,psal,doxy,chla&platform_number=%22${encodeURIComponent(nearestBgcPid)}%22&time%3E=now-90days&doxy%3E=0`
+      : null,
+  };
+}
+
 // ---- 2. PROFILE ------------------------------------------------------------
 /**
- * Physics and BGC in one call. BGC failure does not fail the request — most
- * Argo floats carry no biogeochemical sensors, which is normal.
+ * Physics and BGC in one call. Supports optional ?time=ISO-8601 historical lookup.
  */
 router.get('/profile/:platform_number', async (req, res) => {
   const pid = String(req.params.platform_number).replace(/^argo-/i, '').trim();
   const days = parseInt(req.query.days, 10) || 120;
+  const rawTime = req.query.time ? String(req.query.time).trim() : null;
+
+  let atTime = null;
+  if (rawTime) {
+    const parsed = new Date(rawTime);
+    if (Number.isNaN(parsed.getTime())) {
+      return asError(res, 400, `Invalid time value: ${rawTime}. Expected ISO-8601.`);
+    }
+    atTime = parsed.toISOString();
+  }
 
   const [core, bgc] = await Promise.allSettled([
-    fetchCoreProfile(pid, { days }),
-    fetchBgcProfile(pid, { days: Math.max(days, 365) }),
+    fetchCoreProfile(pid, { days, atTime, windowDays: atTime ? 45 : 30 }),
+    fetchBgcProfile(pid, { days: Math.max(days, 365), atTime, windowDays: 60 }),
   ]);
 
   if (core.status === 'rejected') {
-    return asError(res, 404, core.reason.message, { platform_number: pid });
+    const status = core.reason.code === 'BAD_INPUT' ? 400 : 404;
+    return asError(res, status, core.reason.message, { platform_number: pid, requested_time: atTime });
   }
 
   const p = core.value;
@@ -118,10 +154,16 @@ router.get('/profile/:platform_number', async (req, res) => {
     platform_number: pid,
     cycle_number: p.cycle_number,
     time: p.time,
+    requested_time: atTime,
     lat: p.lat,
     lon: p.lon,
-    mode: 'LIVE',
+    mode: atTime ? 'HISTORICAL' : 'LIVE',
     source: 'ifremer-erddap',
+    verification: buildVerificationLinks({
+      pid,
+      cycleNumber: p.cycle_number,
+      observedTime: p.time,
+    }),
 
     // Existing field kept so the current frontend chart keeps working.
     profile: p.levels.map((l) => ({
@@ -607,7 +649,19 @@ async function handleValidation(req, res) {
     time: p.time,
     requested_time: atTime,
     location: { lat: p.lat, lon: p.lon },
-    model: { available: model.available, reason: model.reason, source: model.source ?? null },
+    model: {
+      available: model.available,
+      reason: model.reason,
+      source: model.source ?? null,
+      time: model.variables?.temperature_time || model.variables?.salinity_time || null,
+    },
+    verification: buildVerificationLinks({
+      pid,
+      cycleNumber: p.cycle_number,
+      observedTime: p.time,
+      modelTime: model.variables?.temperature_time || model.variables?.salinity_time || null,
+      nearestBgcPid: (aiObsBgc || aiModBgc)?.nearestBgcAnchor?.platformNumber || null,
+    }),
     ai_diagnostics: {
       density_kg_m3: (aiObsBgc || aiModBgc)?.density ?? null,
       sound_speed_m_s: (aiObsBgc || aiModBgc)?.soundSpeed ?? null,

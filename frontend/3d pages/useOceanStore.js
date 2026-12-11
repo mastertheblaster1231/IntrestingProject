@@ -619,9 +619,10 @@ export const useOceanStore = create((set, get) => ({
    * @param {string|Date|number} timestamp
    */
   setSelectedTimestamp: (timestamp) => {
+    const isHistorical = Boolean(timestamp);
     let dateObj;
     try {
-      dateObj = new Date(timestamp);
+      dateObj = isHistorical ? new Date(timestamp) : new Date();
       if (isNaN(dateObj.getTime())) dateObj = new Date();
     } catch {
       dateObj = new Date();
@@ -648,19 +649,19 @@ export const useOceanStore = create((set, get) => ({
     }));
 
     if (typeof window !== "undefined" && window.OCEAN_STATE) {
-      window.OCEAN_STATE.selectedTimestamp = isoString;
+      window.OCEAN_STATE.selectedTimestamp = isHistorical ? isoString : null;
       const hour = dateObj.getHours() + dateObj.getMinutes() / 60.0;
       window.OCEAN_STATE.simulatedHour = hour;
     }
 
-    const { _activeArgoProfile } = get();
-    if (activeInstrument) {
-      get()._recalculateModelComparison(
-        _activeArgoProfile,
-        activeInstrument,
-        targetDepth,
+    if (activeInstrument?.floatId) {
+      // Historical date -> query matching cycle via ?time=; null -> return to live latest cycle
+      return get().selectFloat(
+        activeInstrument.floatId,
+        isHistorical ? { time: isoString } : {},
       );
     }
+    return null;
   },
 
   // ─── MULTI-DEVICE COMPARISON STATE ──────────────────────────────────────
@@ -1025,9 +1026,9 @@ export const useOceanStore = create((set, get) => ({
               aiPredicted: {
                 ...(prevComp.aiPredicted || {}),
                 observed: {
-                  dissolvedOxygen: Boolean(aiPred.doxy) && prevObs.dissolvedOxygen == null,
-                  chlorophyll: Boolean(aiPred.chla) && prevObs.chlorophyll == null,
-                  currentSpeed: Boolean(aiPred.current_speed_m_s) && prevObs.currentSpeed == null,
+                  dissolvedOxygen: Boolean(aiPred.doxy),
+                  chlorophyll: Boolean(aiPred.chla),
+                  currentSpeed: Boolean(aiPred.current_speed_m_s),
                 },
               },
             },
@@ -1064,10 +1065,12 @@ export const useOceanStore = create((set, get) => ({
    *
    * @param {string|number} floatId  WMO platform number, e.g. "2902351"
    */
-  selectFloat: async (floatId) => {
+  selectFloat: async (floatId, options = {}) => {
     const rawId = String(floatId).replace(/^argo-/i, "");
-    if (_inflightSelectFloat.has(rawId)) {
-      return _inflightSelectFloat.get(rawId);
+    const timeKey = options?.time ? String(options.time) : "latest";
+    const inflightKey = `${rawId}@${timeKey}`;
+    if (_inflightSelectFloat.has(inflightKey)) {
+      return _inflightSelectFloat.get(inflightKey);
     }
 
     const runSelect = async () => {
@@ -1114,7 +1117,7 @@ export const useOceanStore = create((set, get) => ({
     // so this await always resolves (never rejects).
     let argoProfile;
     try {
-      argoProfile = await fetchLiveArgoProfile(rawId);
+      argoProfile = await fetchLiveArgoProfile(rawId, { time: options?.time || null });
     } catch (unexpectedError) {
       // This branch should never be hit (argoService catches all errors internally),
       // but we guard it anyway for production robustness
@@ -1291,9 +1294,9 @@ export const useOceanStore = create((set, get) => ({
     };
 
     const promise = runSelect().finally(() => {
-      _inflightSelectFloat.delete(rawId);
+      _inflightSelectFloat.delete(inflightKey);
     });
-    _inflightSelectFloat.set(rawId, promise);
+    _inflightSelectFloat.set(inflightKey, promise);
     return promise;
   },
 
@@ -1335,7 +1338,7 @@ export const useOceanStore = create((set, get) => ({
       timestamp,
     );
 
-    // Immediate state update with loading indicator
+    // Clear previous depth's model/AI predictions immediately so stale 15m data never shows at deep depths
     set((state) => ({
       modelComparison: {
         ...state.modelComparison,
@@ -1346,6 +1349,10 @@ export const useOceanStore = create((set, get) => ({
         matchingMethod: provenance.matchingMethod,
         provenance,
         observed: obsVars,
+        model: {},
+        delta: {},
+        modelAvailable: false,
+        aiPredicted: { observed: {}, model: {} },
       },
     }));
 

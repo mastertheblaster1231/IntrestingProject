@@ -944,21 +944,23 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
   const [backendData, setBackendData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [selectedDate, setSelectedDate] = useState('');
+  const [appliedDate, setAppliedDate] = useState('');
+  const [showProof, setShowProof] = useState(false);
+  const [fetchNonce, setFetchNonce] = useState(0);
 
   const telemetryId = telemetry?.id;
   const telemetryDepth = telemetry?.depth;
 
   useEffect(() => {
     if (!telemetryId) return;
+    const platformMatch = String(telemetryId).match(/\d+/);
+    if (!platformMatch) return;
+    const platformNumber = platformMatch[0];
 
+    setLoading(true);
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      setLoading(true);
-      const platformMatch = String(telemetryId).match(/\d+/);
-      if (!platformMatch) return;
-      const platformNumber = platformMatch[0];
-
-      const timeParam = selectedDate ? `&time=${encodeURIComponent(selectedDate)}` : '';
+      const timeParam = appliedDate ? `&time=${encodeURIComponent(new Date(appliedDate).toISOString())}` : '';
       const depthVal = telemetryDepth ?? 15;
       const url = `/api/validation?platform_number=${platformNumber}&depth=${depthVal}${timeParam}`;
 
@@ -975,13 +977,34 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
           }
         })
         .finally(() => setLoading(false));
-    }, 120);
+    }, 100);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [telemetryId, telemetryDepth, selectedDate]);
+  }, [telemetryId, telemetryDepth, appliedDate, fetchNonce]);
+
+  const handleApplyTimeQuery = useCallback(() => {
+    if (!selectedDate) {
+      setFetchNonce((n) => n + 1);
+      return;
+    }
+    setAppliedDate(selectedDate);
+    setFetchNonce((n) => n + 1);
+    if (useOceanStore.getState()?.setSelectedTimestamp) {
+      useOceanStore.getState().setSelectedTimestamp(selectedDate);
+    }
+  }, [selectedDate]);
+
+  const handleResetRealtime = useCallback(() => {
+    setSelectedDate('');
+    setAppliedDate('');
+    setFetchNonce((n) => n + 1);
+    if (useOceanStore.getState()?.setSelectedTimestamp) {
+      useOceanStore.getState().setSelectedTimestamp(null);
+    }
+  }, []);
 
   if (!telemetry) return null;
 
@@ -1028,12 +1051,14 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
     (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.dissolvedOxygen) : null);
   const deltaO2 = obsO2 != null && modelO2 != null ? +(obsO2 - modelO2).toFixed(1) : null;
   const obsO2IsAi =
+    obsO2 != null &&
     telemetry.dissolvedOxygen == null &&
     ((backendMatchesDepth && Boolean(doxyRow?.observed_is_predicted)) ||
       (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.observed?.dissolvedOxygen)));
   const modO2IsAi =
-    (backendMatchesDepth && Boolean(doxyRow?.model_is_predicted)) ||
-    (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.dissolvedOxygen));
+    modelO2 != null &&
+    ((backendMatchesDepth && Boolean(doxyRow?.model_is_predicted)) ||
+      (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.dissolvedOxygen)));
   const hasO2 = obsO2 != null || modelO2 != null || telemetry.hasBgc;
 
   const obsSpeed =
@@ -1063,12 +1088,14 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
     (storeMatchesDepth ? finiteOrNull(modelComparison?.model?.chlorophyll) : null);
   const deltaChl = obsChl != null && modelChl != null ? +(obsChl - modelChl).toFixed(2) : null;
   const obsChlIsAi =
+    obsChl != null &&
     telemetry.chlorophyll == null &&
     ((backendMatchesDepth && Boolean(chlaRow?.observed_is_predicted)) ||
       (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.observed?.chlorophyll)));
   const modChlIsAi =
-    (backendMatchesDepth && Boolean(chlaRow?.model_is_predicted)) ||
-    (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.chlorophyll));
+    modelChl != null &&
+    ((backendMatchesDepth && Boolean(chlaRow?.model_is_predicted)) ||
+      (storeMatchesDepth && Boolean(modelComparison?.aiPredicted?.model?.chlorophyll)));
   const hasChl = obsChl != null || modelChl != null || telemetry.hasBgc;
 
   const anyAiUsed = obsO2IsAi || modO2IsAi || obsSpeedIsAi || modSpeedIsAi || obsChlIsAi || modChlIsAi;
@@ -1126,7 +1153,9 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
         
         <div style={{ display: 'flex', gap: '4px' }}>
           <button
-            onClick={() => { /* fetching triggers automatically via useEffect */ }}
+            type="button"
+            onClick={handleApplyTimeQuery}
+            title="Retrieve closest real Argo cycle & model grid at selected date/time"
             style={{
               background: 'rgba(0, 229, 255, 0.15)',
               border: '1px solid rgba(0, 229, 255, 0.4)',
@@ -1139,10 +1168,12 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
               whiteSpace: 'nowrap'
             }}
           >
-            Get data
+            {loading ? 'Loading…' : 'Get data'}
           </button>
           <button
-            onClick={() => setSelectedDate('')}
+            type="button"
+            onClick={handleResetRealtime}
+            title="Return to latest real-time Argo float cycle"
             style={{
               background: 'rgba(74, 222, 128, 0.15)',
               border: '1px solid rgba(74, 222, 128, 0.4)',
@@ -1152,8 +1183,7 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
               fontSize: '0.6rem',
               fontWeight: 700,
               cursor: 'pointer',
-              opacity: selectedDate ? 1 : 0.5,
-              pointerEvents: selectedDate ? 'auto' : 'none',
+              opacity: appliedDate || selectedDate ? 1 : 0.65,
               whiteSpace: 'nowrap'
             }}
           >
@@ -1480,8 +1510,8 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
         </div>
       </div>
 
-      {/* BGC Optics & Float Mechanics Strip */}
-      {(backendData?.ai_diagnostics || backendData?.density != null) && (
+      {/* BGC Optics & Float Mechanics Strip (only shown when depth matches) */}
+      {backendMatchesDepth && backendData?.ai_diagnostics ? (
         <div
           style={{
             marginTop: 6,
@@ -1497,15 +1527,19 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8' }}>
-            <span>🌊 Density: <strong style={{ color: '#38bdf8' }}>{backendData.ai_diagnostics?.density_kg_m3 ?? backendData.density ?? '--'} kg/m³</strong></span>
-            <span>🔊 Sound: <strong style={{ color: '#38bdf8' }}>{backendData.ai_diagnostics?.sound_speed_m_s ?? backendData.soundSpeed ?? '--'} m/s</strong></span>
+            <span>🌊 Density: <strong style={{ color: '#38bdf8' }}>{backendData.ai_diagnostics.density_kg_m3 ?? '--'} kg/m³</strong></span>
+            <span>🔊 Sound: <strong style={{ color: '#38bdf8' }}>{backendData.ai_diagnostics.sound_speed_m_s ?? '--'} m/s</strong></span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', color: '#94a3b8' }}>
-            <span>☀️ PAR: <strong style={{ color: '#fbbf24' }}>{backendData.ai_diagnostics?.par_umol_m2_s ?? backendData.par ?? '--'} μmol/m²·s</strong></span>
-            <span>🌿 CDOM: <strong style={{ color: '#a78bfa' }}>{backendData.ai_diagnostics?.cdom_ppb ?? backendData.cdom ?? '--'} ppb</strong></span>
+            <span>☀️ PAR: <strong style={{ color: '#fbbf24' }}>{backendData.ai_diagnostics.par_umol_m2_s ?? '--'} μmol/m²·s</strong></span>
+            <span>🌿 CDOM: <strong style={{ color: '#a78bfa' }}>{backendData.ai_diagnostics.cdom_ppb ?? '--'} ppb</strong></span>
           </div>
         </div>
-      )}
+      ) : loading ? (
+        <div style={{ marginTop: 6, padding: '4px 8px', fontSize: '0.58rem', color: '#94a3b8', fontStyle: 'italic' }}>
+          Syncing {depth}m live profile & AI virtual sensors…
+        </div>
+      ) : null}
 
       {anyAiUsed && (
         <div
@@ -1521,9 +1555,99 @@ function ModelVsObsTopSection({ telemetry, surfaceCurrent }) {
           }}
         >
           <strong>✨ AI Virtual Sensor:</strong>{' '}
-          {backendData?.ai_diagnostics?.nearest_bgc_anchor
+          {backendMatchesDepth && backendData?.ai_diagnostics?.nearest_bgc_anchor
             ? `Predicted from live CTD (T, S, ${depth}m, coords) + BGC-Argo ref #${backendData.ai_diagnostics.nearest_bgc_anchor.platformNumber} (${backendData.ai_diagnostics.nearest_bgc_anchor.distanceKm} km).`
             : `Predicted from live CTD (T, S, ${depth}m, coords) via Weiss O₂ & baroclinic shear physics.`}
+        </div>
+      )}
+
+      {/* Live Source & Real-Time Verification Proof Strip */}
+      {backendData?.verification && (
+        <div
+          style={{
+            marginTop: 6,
+            padding: '5px 7px',
+            borderRadius: 6,
+            background: 'rgba(16, 185, 129, 0.08)',
+            border: '1px solid rgba(52, 211, 153, 0.30)',
+            fontSize: '0.58rem',
+            color: '#d1fae5',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span>
+              <strong>🔬 Proof:</strong>{' '}
+              Cycle #{backendData.cycle_number ?? '—'} •{' '}
+              {backendData.time ? `${new Date(backendData.time).toISOString().replace('T', ' ').slice(0, 16)} UTC` : 'Live'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowProof((v) => !v)}
+              style={{
+                background: 'rgba(16, 185, 129, 0.2)',
+                border: '1px solid rgba(52, 211, 153, 0.45)',
+                color: '#6ee7b7',
+                borderRadius: 4,
+                padding: '1px 6px',
+                fontSize: '0.55rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {showProof ? 'Hide Source ▲' : 'Verify Live Source ▼'}
+            </button>
+          </div>
+          {showProof && (
+            <div style={{ marginTop: 6, paddingTop: 5, borderTop: '1px dashed rgba(52, 211, 153, 0.3)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <div style={{ color: '#a7f3d0' }}>
+                Observed: <strong>{backendData.verification.observed_source}</strong>
+              </div>
+              <div style={{ color: '#a7f3d0' }}>
+                Model Grid: <strong>{backendData.verification.model_time ? `${backendData.verification.model_time} (${backendData.verification.model_source})` : backendData.verification.model_source}</strong>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 3 }}>
+                {backendData.verification.ifremer_erddap_html && (
+                  <a
+                    href={backendData.verification.ifremer_erddap_html}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ color: '#38bdf8', textDecoration: 'underline', fontWeight: 700 }}
+                  >
+                    Raw IFREMER ERDDAP ↗
+                  </a>
+                )}
+                {backendData.verification.incois_erddap_html && (
+                  <a
+                    href={backendData.verification.incois_erddap_html}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ color: '#38bdf8', textDecoration: 'underline', fontWeight: 700 }}
+                  >
+                    INCOIS Model ↗
+                  </a>
+                )}
+                {backendData.verification.nearest_bgc_erddap_html && (
+                  <a
+                    href={backendData.verification.nearest_bgc_erddap_html}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ color: '#d8b4fe', textDecoration: 'underline', fontWeight: 700 }}
+                  >
+                    BGC Ref Anchor ↗
+                  </a>
+                )}
+                <a
+                  href={`/api/validation?platform_number=${encodeURIComponent(String(telemetryId).replace(/\D/g, ''))}&depth=${depth}${appliedDate ? `&time=${encodeURIComponent(new Date(appliedDate).toISOString())}` : ''}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style={{ color: '#6ee7b7', textDecoration: 'underline', fontWeight: 700 }}
+                >
+                  Raw API JSON ↗
+                </a>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

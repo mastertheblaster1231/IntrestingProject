@@ -113,7 +113,9 @@ export async function fetchBgcProfile(
   const pid = String(platformNumber).replace(/^argo-/i, '').trim();
   const cacheKey = `bgc:${pid}:${days}:${maxPres}:${atTime || 'latest'}:${windowDays}`;
 
-  return bgcCache.wrap(cacheKey, async () => {
+  // Cache negative NO_BGC_DATA lookups too so Core-Argo depth slider changes never
+  // re-query IFREMER ERDDAP repeatedly for a float with no BGC sensors.
+  const result = await bgcCache.wrap(cacheKey, async () => {
     const dataVars = ['pres', 'temp', 'psal', ...BGC_VARIABLES];
     const qcVars = dataVars.map((v) => `${v}_qc`);
 
@@ -129,13 +131,12 @@ export async function fetchBgcProfile(
 
     const rows = parseTable(await fetchErddapJson(url));
     if (rows.length === 0) {
-      const err = new Error(
-        atTime
+      return {
+        _noBgcData: true,
+        message: atTime
           ? `Float ${pid} has no BGC cycle within ${windowDays} days of ${atTime}`
-          : `Float ${pid} has no BGC data in the last ${days} days`
-      );
-      err.code = 'NO_BGC_DATA';
-      throw err;
+          : `Float ${pid} has no BGC data in the last ${days} days`,
+      };
     }
 
     const targetCycle = pickCycle(rows, atTime);
@@ -172,6 +173,14 @@ export async function fetchBgcProfile(
       source: 'ifremer-erddap-bgc',
     };
   });
+
+  if (result?._noBgcData) {
+    const err = new Error(result.message);
+    err.code = 'NO_BGC_DATA';
+    throw err;
+  }
+
+  return result;
 }
 
 /**
