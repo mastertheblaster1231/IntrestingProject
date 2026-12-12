@@ -20,7 +20,7 @@
 // Change these values to control the fleet display
 
 export const ARGO_FLEET_CONFIG = {
-  targetCount: 200, // ← How many Argo floats to show on the globe
+  targetCount: Infinity, // Load all live Indian Ocean Argo floats by default
   regionLatMin: 0, // Southern latitude bound
   regionLatMax: 25, // Northern latitude bound
   regionLonMin: 55, // Western longitude bound
@@ -41,7 +41,7 @@ if (typeof window !== "undefined") {
   };
 }
 
-import { apiUrl } from '../services/api.js';
+import { apiUrl } from "../services/api.js";
 
 // ─── ERDDAP ENDPOINTS (CORS-RESILIENT) ───────────────────────────────────────
 // Primary: backend /api/fleet (server-to-server, no CORS, cached, no abort spam)
@@ -50,13 +50,17 @@ import { apiUrl } from '../services/api.js';
 
 function getCandidateErddapUrls() {
   const cfg = ARGO_FLEET_CONFIG;
-  const backendFleetUrl = apiUrl(`/api/fleet?lat_min=${cfg.regionLatMin}&lat_max=${cfg.regionLatMax}&lon_min=${cfg.regionLonMin}&lon_max=${cfg.regionLonMax}&days=${cfg.timeWindowDays}`);
+  const backendFleetUrl = apiUrl(
+    `/api/fleet?lat_min=${cfg.regionLatMin}&lat_max=${cfg.regionLatMax}&lon_min=${cfg.regionLonMin}&lon_max=${cfg.regionLonMax}&days=${cfg.timeWindowDays}`,
+  );
   return [backendFleetUrl];
 }
 
 // Helper to detect backend fleet response (already array, not raw ERDDAP table)
 function isBackendFleetResponse(data) {
-  return Array.isArray(data) && data.length > 0 && data[0].id && data[0].lat != null;
+  return (
+    Array.isArray(data) && data.length > 0 && data[0].id && data[0].lat != null
+  );
 }
 
 // ─── MAIN FETCH FUNCTION ────────────────────────────────────────────────────
@@ -82,9 +86,9 @@ export async function getRealArgoPoints(targetCount) {
           ARGO_FLEET_CONFIG.fetchTimeoutMs,
         );
 
-        const isBackend = url.includes('/api/fleet');
+        const isBackend = url.includes("/api/fleet");
         console.info(
-          `[ArgoFleet] 🛰️ Fetching ${isBackend ? 'backend' : 'ERDDAP'} from: ${url.slice(0, 80)}...`,
+          `[ArgoFleet] 🛰️ Fetching ${isBackend ? "backend" : "ERDDAP"} from: ${url.slice(0, 80)}...`,
         );
         const response = await fetch(url, { signal: controller.signal });
         clearTimeout(timeoutId);
@@ -116,9 +120,13 @@ export async function getRealArgoPoints(targetCount) {
         }
       } catch (endpointErr) {
         // AbortError is expected on timeout / rapid navigation, don't spam as warn
-        const isAbort = endpointErr.name === 'AbortError' || /aborted/i.test(endpointErr.message);
+        const isAbort =
+          endpointErr.name === "AbortError" ||
+          /aborted/i.test(endpointErr.message);
         if (isAbort) {
-          console.info(`[ArgoFleet] Request aborted (timeout or navigation): ${url.slice(0, 45)}...`);
+          console.info(
+            `[ArgoFleet] Request aborted (timeout or navigation): ${url.slice(0, 45)}...`,
+          );
         } else {
           console.warn(
             `[ArgoFleet] Endpoint attempt failed (${url.slice(0, 45)}...):`,
@@ -214,7 +222,11 @@ export async function getRealArgoPoints(targetCount) {
     }
 
     if (typeof window !== "undefined") {
-      const src = uniqueFloats[0]?.dataSource || (Array.isArray(data) ? "Backend /api/fleet (Live)" : "IFREMER ERDDAP (Live Real-Time)");
+      const src =
+        uniqueFloats[0]?.dataSource ||
+        (Array.isArray(data)
+          ? "Backend /api/fleet (Live)"
+          : "IFREMER ERDDAP (Live Real-Time)");
       window.argoFleetStatus = {
         isRealTime: true,
         source: src,
@@ -228,9 +240,9 @@ export async function getRealArgoPoints(targetCount) {
       );
     }
 
-    // Return exactly targetCount floats
+    // Return up to requested count (or all available floats when Infinity)
     if (uniqueFloats.length >= 20) {
-      return uniqueFloats.slice(0, count);
+      return Number.isFinite(count) ? uniqueFloats.slice(0, count) : uniqueFloats;
     }
 
     // If too few from ERDDAP, supplement with fallback data
@@ -240,7 +252,8 @@ export async function getRealArgoPoints(targetCount) {
     const fallback = getIndianOceanFallback();
     const existingIds = new Set(uniqueFloats.map((f) => f.id));
     const supplement = fallback.filter((f) => !existingIds.has(f.id));
-    return [...uniqueFloats, ...supplement].slice(0, count);
+    const combined = [...uniqueFloats, ...supplement];
+    return Number.isFinite(count) ? combined.slice(0, count) : combined;
   } catch (err) {
     console.warn(
       "[ArgoFleet] ⚠️ ERDDAP live fetch unavailable — serving authentic Indian Ocean fallback:",

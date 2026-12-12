@@ -1,56 +1,62 @@
 /**
- * hazardCalculators.js
- * ====================
- * Pure client-side precision oceanographic & geophysical calculators matching
- * backend/services/hazardPredictors.js for instant 0ms interactive calculations:
- *
- * Cyclone Physics:
- *   - Leipper & Volgenau (1972) TCHP integration above 26C isotherm (kJ/cm^2)
- *   - Emanuel (1988, 1995) Maximum Potential Intensity (MPI) & Central Pressure
- *   - Emanuel & Nolan (2004) Genesis Potential Index (GPI)
- *   - SHIPS-style Rapid Intensification (RI) Probability (%)
- *
- * Volcano & Tsunami Physics:
- *   - Mogi (1958) Crustal Inflation Volume & Magma Chamber Overpressure (MPa)
- *   - Hydrostatic Submarine Boiling & Phreatomagmatic Explosivity (MPa)
- *   - Gutenberg-Richter Daily Seismic Energy (log10 J)
- *   - Shallow/Deep-Water Tsunami Celerity c = sqrt(g * H) & Propagation ETA
+ * Client-side Physics Engines for Cyclone Predictor & Volcano / Tsunami Predictor
+ * ================================================================================
+ * Strictly synchronized 1-to-1 with backend/services/hazardPredictors.js (Modules 1 & 2):
+ *  - Cyclone: Leipper & Volgenau (1972) TCHP (c_p=3990), Bolton (1980) q(e,P),
+ *    Emanuel MPI (V_10m = 0.8 * V_grad; True Carnot (Ts-T0)/Ts vs dissipative (Ts-T0)/T0),
+ *    Emanuel & Nolan (2004) GPI with |phi|<4 deg equatorial gate & calibrated tiers,
+ *    shear-penalized SHIPS-RII RI score (capped <=15% when V_shear > 12.5 m/s),
+ *    Active System Status gate, and BLT/ILD/MLD Cold Wake Risk.
+ *  - Volcano & Tsunami: Live Monitoring vs What-If Simulation separation (unmonitored = null, w=0),
+ *    USGS 150 km shallow swarm & 0 J formatting, corrected 0/100/500/2950 m boiling regimes,
+ *    Argo <=100 km plume gate, Mogi point source (mu=10 GPa, a=1000 m) in Simulation Mode only,
+ *    active-sensor normalized Risk, and Tsunami Threat Gate.
  */
 
-const CP_SEAWATER = 4178; // J / (kg * degC)
-const OMEGA = 7.292115e-5; // rad/s
-const LV_LATENT = 2.5e6; // J/kg
-const CP_AIR = 1004; // J/(kg*K)
-const GRAVITY = 9.80665; // m/s^2
+const CP_SEAWATER = 3990;
+const OMEGA = 7.2921e-5;
+const LV_LATENT = 2.501e6;
+const CP_AIR = 1005.7;
+const GRAVITY = 9.80665;
+const RHO_DEEP = 1028;
+const CRITICAL_PRESSURE_MPA = 29.8;
 
-const round = (v, dec = 2) => {
-  if (v === null || v === undefined || !Number.isFinite(v)) return null;
-  const f = 10 ** dec;
-  return Math.round(v * f) / f;
-};
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
+}
 
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+function finiteOrNull(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function round(v, d = 2) {
+  const n = finiteOrNull(v);
+  if (n === null) return null;
+  const f = 10 ** d;
+  return Math.round(n * f) / f;
+}
 
 export function haversineKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
-  const toRad = (d) => (d * Math.PI) / 180;
+  const toRad = (deg) => (deg * Math.PI) / 180;
   const dLat = toRad(lat2 - lat1);
   const dLon = toRad(lon2 - lon1);
   const a =
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(clamp(a, 0, 1)));
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
 }
 
 export function bearingDeg(lat1, lon1, lat2, lon2) {
-  const toRad = (d) => (d * Math.PI) / 180;
-  const toDeg = (r) => (r * 180) / Math.PI;
+  const toRad = (deg) => (deg * Math.PI) / 180;
   const phi1 = toRad(lat1);
   const phi2 = toRad(lat2);
-  const dLam = toRad(lon2 - lon1);
-  const y = Math.sin(dLam) * Math.cos(phi2);
-  const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLam);
-  return Math.round((toDeg(Math.atan2(y, x)) + 360) % 360);
+  const dLon = toRad(lon2 - lon1);
+  const y = Math.sin(dLon) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLon);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
 }
 
 export const INDIAN_OCEAN_VOLCANOES = [
@@ -59,440 +65,624 @@ export const INDIAN_OCEAN_VOLCANOES = [
     name: 'Barren Island',
     region: 'Andaman Volcanic Arc (India)',
     type: 'Stratovolcano (Active)',
+    ventType: 'SUBAERIAL_ISLAND',
     lat: 12.278,
     lon: 93.858,
     summitElevationM: 354,
     ventDepthM: 0,
     oceanDepthM: 1800,
     lastKnownEruption: '2022',
-    baselineAlert: 'ADVISORY',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'narcondam',
     name: 'Narcondam',
     region: 'Andaman Volcanic Arc (India)',
     type: 'Stratovolcano (Dormant)',
+    ventType: 'SUBAERIAL_ISLAND',
     lat: 13.43,
     lon: 94.28,
     summitElevationM: 710,
     ventDepthM: 0,
     oceanDepthM: 1650,
     lastKnownEruption: 'Holocene',
-    baselineAlert: 'NORMAL',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'krakatau',
     name: 'Anak Krakatau',
     region: 'Sunda Strait Volcanic Arc',
     type: 'Caldera / Phreatomagmatic',
+    ventType: 'SUBMARINE_SHALLOW',
     lat: -6.102,
     lon: 105.423,
     summitElevationM: 157,
     ventDepthM: 25,
     oceanDepthM: 250,
     lastKnownEruption: '2024',
-    baselineAlert: 'WATCH',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'piton-fournaise',
     name: 'Piton de la Fournaise',
     region: 'Réunion Hotspot (SW Indian Ocean)',
     type: 'Shield Volcano (Frequent)',
+    ventType: 'SUBAERIAL_ISLAND',
     lat: -21.244,
     lon: 55.708,
     summitElevationM: 2632,
     ventDepthM: 0,
     oceanDepthM: 3500,
     lastKnownEruption: '2023',
-    baselineAlert: 'ADVISORY',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'karthala',
     name: 'Karthala',
     region: 'Comoros Archipelago (W Indian Ocean)',
     type: 'Shield Volcano',
+    ventType: 'SUBAERIAL_ISLAND',
     lat: -11.75,
     lon: 43.35,
     summitElevationM: 2361,
     ventDepthM: 0,
     oceanDepthM: 2800,
     lastKnownEruption: '2007',
-    baselineAlert: 'NORMAL',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'kairei-vent',
     name: 'Kairei Hydrothermal Vent Field',
     region: 'Central Indian Ridge Triple Junction',
     type: 'Submarine Black-Smoker Rift',
+    ventType: 'SUBMARINE_DEEP',
     lat: -25.32,
     lon: 70.04,
     summitElevationM: -2420,
     ventDepthM: 2420,
     oceanDepthM: 2420,
     lastKnownEruption: 'Active Hydrothermal Venting',
-    baselineAlert: 'NORMAL',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'edmond-vent',
     name: 'Edmond Hydrothermal Field',
     region: 'Central Indian Ridge',
     type: 'Submarine Rift Vent',
+    ventType: 'SUBMARINE_DEEP',
     lat: -23.878,
     lon: 69.597,
     summitElevationM: -3290,
     ventDepthM: 3290,
     oceanDepthM: 3290,
     lastKnownEruption: 'Active Hydrothermal Venting',
-    baselineAlert: 'NORMAL',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'andaman-rift',
     name: 'Andaman Back-Arc Rift',
     region: 'Andaman Sea Spreading Center',
     type: 'Submarine Rift Zone',
+    ventType: 'SUBMARINE_DEEP',
     lat: 10.5,
     lon: 94.3,
     summitElevationM: -1900,
     ventDepthM: 1900,
     oceanDepthM: 2100,
     lastKnownEruption: 'Seismic-Hydrothermal Zone',
-    baselineAlert: 'NORMAL',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
   {
     id: 'carlsberg-ridge',
     name: 'Carlsberg Ridge Vent Zone',
     region: 'NW Indian Ocean Mid-Ocean Ridge',
     type: 'Submarine Spreading Ridge',
+    ventType: 'SUBMARINE_DEEP',
     lat: 5.5,
     lon: 61.5,
     summitElevationM: -2800,
     ventDepthM: 2800,
     oceanDepthM: 3100,
     lastKnownEruption: 'Active Mid-Ocean Spreading',
-    baselineAlert: 'NORMAL',
+    baselineAlert: 'UNMONITORED_BASELINE',
   },
 ];
 
+function quickSigma0(T, S) {
+  const t = Number.isFinite(T) ? T : 24;
+  const s = Number.isFinite(S) ? S : 35;
+  const rhow = 999.842594 + 6.793952e-2 * t - 9.09529e-3 * t * t + 1.001685e-4 * t ** 3;
+  const a = 0.824493 - 4.0899e-3 * t + 7.6438e-5 * t * t;
+  const b = -5.72466e-3 + 1.0227e-4 * t;
+  return rhow + a * s + b * Math.pow(Math.max(0, s), 1.5) + 4.8314e-4 * s * s - 1000;
+}
+
 export function extractArgoCycloneSeed(argoProfile, latFallback = 12, lonFallback = 85) {
-  const levels = argoProfile?.profile || argoProfile?.levels || [];
-  const sorted = [...levels]
-    .filter((l) => Number.isFinite(l.depth) && Number.isFinite(l.temperature ?? l.temp))
+  const pts = argoProfile?.profile || argoProfile?.levels || argoProfile?.physics?.levels || [];
+  const valid = pts
+    .filter((p) => p && Number.isFinite(Number(p.depth)) && Number.isFinite(Number(p.temp ?? p.temperature)))
+    .map((p) => {
+      const temp = Number(p.temp ?? p.temperature);
+      const salinity = Number.isFinite(Number(p.salinity ?? p.psal)) ? Number(p.salinity ?? p.psal) : 35.0;
+      const sigma = quickSigma0(temp, salinity);
+      return { depth: Number(p.depth), temp, salinity, rho: 1000 + sigma, sigma };
+    })
     .sort((a, b) => a.depth - b.depth);
-  if (sorted.length < 2) return null;
 
-  const sfc = sorted[0];
-  const sst = sfc.temperature ?? sfc.temp;
-  const salinitySfc = sfc.salinity ?? 34.0;
-  const lvl50 = sorted.reduce((best, cur) =>
-    Math.abs(cur.depth - 50) < Math.abs(best.depth - 50) ? cur : best
-  );
-  const salinity50 = lvl50.salinity ?? salinitySfc;
-
-  const findIso = (target) => {
-    if ((sorted[0].temperature ?? sorted[0].temp) < target) return 0;
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const tA = sorted[i].temperature ?? sorted[i].temp;
-      const tB = sorted[i + 1].temperature ?? sorted[i + 1].temp;
-      if (tA >= target && tB < target) {
-        const f = (tA - target) / Math.max(1e-6, tA - tB);
-        return sorted[i].depth + f * (sorted[i + 1].depth - sorted[i].depth);
-      }
-    }
-    return sorted[sorted.length - 1].depth;
-  };
-
-  let tchpJ = 0;
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const z1 = sorted[i].depth;
-    const z2 = sorted[i + 1].depth;
-    const t1 = sorted[i].temperature ?? sorted[i].temp;
-    const t2 = sorted[i + 1].temperature ?? sorted[i + 1].temp;
-    if (t1 <= 26 && t2 <= 26) break;
-    let dz = z2 - z1;
-    let excess = (t1 - 26 + (t2 - 26)) / 2;
-    if (t1 > 26 && t2 <= 26) {
-      dz *= (t1 - 26) / Math.max(1e-6, t1 - t2);
-      excess = (t1 - 26) / 2;
-    }
-    if (excess > 0 && dz > 0) tchpJ += CP_SEAWATER * 1022 * excess * dz;
+  if (valid.length === 0) {
+    return { sst: 28.5, d26: 75, d20: 135, tchp: 72, salinitySfc: 33.8, salinity50: 34.5, blt: 8, ild: null, mld: null, deltaS50: 0.7, lat: latFallback, lon: lonFallback };
   }
 
+  if (valid[0].depth > 0) valid.unshift({ ...valid[0], depth: 0 });
+  const sst = valid[0].temp;
+
+  const findCross = (threshold, getter, below = true, startZ = 0) => {
+    for (let i = 0; i < valid.length - 1; i++) {
+      if (valid[i + 1].depth < startZ) continue;
+      const v1 = getter(valid[i]);
+      const v2 = getter(valid[i + 1]);
+      if (below && v1 >= threshold && v2 < threshold) {
+        return valid[i].depth + ((threshold - v1) / (v2 - v1)) * (valid[i + 1].depth - valid[i].depth);
+      }
+      if (!below && v1 <= threshold && v2 > threshold) {
+        return valid[i].depth + ((threshold - v1) / (v2 - v1)) * (valid[i + 1].depth - valid[i].depth);
+      }
+    }
+    return null;
+  };
+
+  let d26 = 0;
+  let tchp = 0;
+  if (sst >= 26) {
+    const crossed = findCross(26, (p) => p.temp, true, 0);
+    d26 = crossed ?? valid[valid.length - 1].depth;
+    const clipped = valid.filter((p) => p.depth < d26);
+    clipped.push({ depth: d26, temp: 26, rho: 1022 });
+    for (let i = 0; i < clipped.length - 1; i++) {
+      const dz = Math.max(0, clipped[i + 1].depth - clipped[i].depth);
+      const y1 = clipped[i].rho * CP_SEAWATER * Math.max(0, clipped[i].temp - 26);
+      const y2 = clipped[i + 1].rho * CP_SEAWATER * Math.max(0, clipped[i + 1].temp - 26);
+      tchp += (0.5 * (y1 + y2) * dz) / 1e7;
+    }
+  }
+
+  const d20 = sst >= 20 ? (findCross(20, (p) => p.temp, true, 0) ?? valid[valid.length - 1].depth) : 0;
+
+  const interp = (zTarget, field) => {
+    const c = Math.max(valid[0].depth, Math.min(valid[valid.length - 1].depth, zTarget));
+    for (let i = 0; i < valid.length - 1; i++) {
+      if (valid[i].depth <= c && valid[i + 1].depth >= c) {
+        const f = (c - valid[i].depth) / Math.max(1e-6, valid[i + 1].depth - valid[i].depth);
+        return valid[i][field] + f * (valid[i + 1][field] - valid[i][field]);
+      }
+    }
+    return valid[0][field];
+  };
+
+  const refZ = valid[valid.length - 1].depth >= 10 ? 10 : valid[0].depth;
+  const t10 = interp(refZ, 'temp');
+  const s10sig = interp(refZ, 'sigma');
+  const ild = findCross(t10 - 0.5, (p) => p.temp, true, refZ);
+  const mld = findCross(s10sig + 0.125, (p) => p.sigma, false, refZ);
+  const blt = ild != null && mld != null ? Math.max(0, ild - mld) : 0;
+
+  const s5 = interp(5, 'salinity');
+  const s50 = interp(50, 'salinity');
+
   return {
-    sst: round(sst, 2),
-    d26: round(findIso(26), 1),
-    d20: round(findIso(20), 1),
-    tchp: round(tchpJ * 1e-7, 2),
-    salinitySfc: round(salinitySfc, 2),
-    salinity50: round(salinity50, 2),
-    lat: argoProfile?.lat ?? latFallback,
-    lon: argoProfile?.lon ?? lonFallback,
+    sst: Number(sst.toFixed(2)),
+    d26: Number(d26.toFixed(1)),
+    d20: Number(d20.toFixed(1)),
+    tchp: Number(tchp.toFixed(2)),
+    salinitySfc: Number(s5.toFixed(2)),
+    salinity50: Number(s50.toFixed(2)),
+    deltaS50: Number((s50 - s5).toFixed(2)),
+    ild: ild != null ? Number(ild.toFixed(1)) : null,
+    mld: mld != null ? Number(mld.toFixed(1)) : null,
+    blt: Number(blt.toFixed(1)),
+    lat: Number.isFinite(argoProfile?.lat) ? argoProfile.lat : latFallback,
+    lon: Number.isFinite(argoProfile?.lon) ? argoProfile.lon : lonFallback,
   };
 }
 
 export function computeCycloneModel({
-  sst = 29.0,
+  sst = 28.5,
   d26 = 75,
   d20 = 135,
   tchp = null,
   salinitySfc = 33.8,
-  salinity50 = 34.6,
-  lat = 12.0,
-  rh600 = 72,
-  windShear = 9.0,
+  salinity50 = 34.5,
+  ild = null,
+  mld = null,
+  blt = 0,
+  deltaS50 = null,
+  lat = 12,
+  lon = 85,
+  airTemp2mC = null,
+  rh2mPct = 80,
+  rh600 = 70,
+  windShear = 9,
   outflowTempC = -73,
-  envPressureHpa = 1008,
-  relVorticity1e5 = 1.8,
-  ckCdRatio = 0.9,
-} = {}) {
-  const num = (v, fb) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : fb);
-  const Ts = clamp(num(sst, 28.5), 18, 35);
-  const T0 = clamp(num(outflowTempC, -73), -90, -45);
-  const depth26 = clamp(num(d26, 0), 0, 300);
-  const depth20 = clamp(num(d20, 120), 0, 500);
-  const latDeg = clamp(num(lat, 10), -45, 45);
-  const rh = clamp(num(rh600, 70), 15, 100);
-  const shear = clamp(num(windShear, 10), 0, 45);
-  const pEnv = clamp(num(envPressureHpa, 1008), 980, 1025);
-  const ckCd = clamp(num(ckCdRatio, 0.9), 0.5, 1.4);
+  envPressureHpa = 1010,
+  zeta850 = 0,
+  hasActiveCyclone = false,
+  activeCyclone = null,
+}) {
+  const sstVal = clamp(finiteOrNull(sst) ?? 28.5, 15, 34);
+  const d26Val = sstVal < 26 ? 0 : clamp(finiteOrNull(d26) ?? 0, 0, 350);
+  const d20Val = clamp(finiteOrNull(d20) ?? 130, 0, 450);
+  const latVal = clamp(finiteOrNull(lat) ?? 12, -45, 45);
+  const absLat = Math.abs(latVal);
+  const t2m = finiteOrNull(airTemp2mC) ?? sstVal - 1.0;
+  const rh2m = clamp(finiteOrNull(rh2mPct) ?? 80, 30, 100);
+  const rh600Val = clamp(finiteOrNull(rh600) ?? 70, 15, 98);
+  const shearVal = clamp(finiteOrNull(windShear) ?? 9, 0, 40);
+  const t0Val = clamp(finiteOrNull(outflowTempC) ?? (-80 + 0.35 * Math.min(30, absLat)), -92, -35);
+  const pMsl = clamp(finiteOrNull(envPressureHpa) ?? 1010, 960, 1030);
 
-  const estTchp =
-    tchp != null && Number.isFinite(Number(tchp))
-      ? Math.max(0, Number(tchp))
-      : Ts > 26 && depth26 > 0
-        ? round(CP_SEAWATER * 1022 * 0.62 * (Ts - 26) * depth26 * 1e-7, 2)
-        : 0;
+  const tchpVal =
+    sstVal < 26
+      ? 0
+      : finiteOrNull(tchp) !== null
+        ? Math.max(0, finiteOrNull(tchp))
+        : (1022 * CP_SEAWATER * 0.52 * (sstVal - 26) * d26Val) / 1e7;
 
-  const esSfc = 6.112 * Math.exp((17.67 * Ts) / (Ts + 243.5));
-  const qsSfc = (0.622 * esSfc) / Math.max(100, pEnv - esSfc);
-  const Ta = Ts - 1.0;
-  const eaAir = 0.8 * 6.112 * Math.exp((17.67 * Ta) / (Ta + 243.5));
-  const qaAir = (0.622 * eaAir) / Math.max(100, pEnv - eaAir);
+  const TsK = sstVal + 273.15;
+  const TaK = t2m + 273.15;
+  const T0K = t0Val + 273.15;
+  const esBolton = (Tc) => 6.112 * Math.exp((17.67 * Tc) / (Tc + 243.5));
+  const specificQ = (e, P) => (0.622 * e) / Math.max(100, P - 0.378 * e);
 
-  const TsK = Ts + 273.15;
-  const T0K = T0 + 273.15;
-  const efficiency = Math.max(0, (TsK - T0K) / T0K);
-  const deltaK = Math.max(0, CP_AIR * (Ts - Ta) + LV_LATENT * (qsSfc - qaAir));
+  const q0Star = specificQ(esBolton(sstVal), pMsl);
+  const qaAir = specificQ((rh2m / 100) * esBolton(t2m), pMsl);
 
-  const oceanCoupling = clamp(0.68 + 0.32 * (1 - Math.exp(-depth26 / 45)), 0.65, 1.04);
-  const shearDamping = 1 / (1 + 0.011 * Math.max(0, shear - 12));
-  const latFactor = clamp(Math.sin((Math.abs(latDeg) * Math.PI) / 180) / Math.sin((8 * Math.PI) / 180), 0.35, 1.0);
+  const k0Star = CP_AIR * TsK + LV_LATENT * q0Star;
+  const kaAir = CP_AIR * TaK + LV_LATENT * qaAir;
 
-  const mpiMs = Math.sqrt(Math.max(0, ckCd * efficiency * deltaK * 0.52) * oceanCoupling) *
-    (depth26 <= 0 && Ts < 26.2 ? 0.55 : 1.0);
-  const achievableMs = mpiMs * shearDamping * clamp(0.7 + 0.3 * (rh / 75), 0.55, 1.08);
-  const mpiKnots = round(achievableMs * 1.94384, 1);
-  const mpiKmh = round(achievableMs * 3.6, 1);
-  const centralPressureHpa = round(pEnv - Math.pow(mpiKnots / 6.3, 1 / 0.644), 1);
+  const carnotEfficiencyPct = clamp(((TsK - T0K) / TsK) * 100, 0, 60);
+  const dissFactor = Math.max(0, (TsK - T0K) / T0K);
+  const vGradMs = Math.sqrt(Math.max(0, 0.9 * dissFactor * Math.max(0, k0Star - kaAir)));
+  const vMpi10mMs = 0.8 * vGradMs;
+  const mpiKt = vMpi10mMs * 1.94384;
+  const mpiKmh = vMpi10mMs * 3.6;
+  const minPressureHpa = mpiKt > 5 ? pMsl - Math.pow(mpiKt / 6.7, 1 / 0.644) : pMsl;
 
-  const coriolis = Math.abs(2 * OMEGA * Math.sin((latDeg * Math.PI) / 180));
-  const absVort1e5 = coriolis * 1e5 + Math.abs(Number(relVorticity1e5) || 1.5);
-  const gpi = round(
-    Math.pow(absVort1e5, 1.5) *
-      Math.pow(rh / 50, 3) *
-      Math.pow(mpiMs / 70, 3) *
-      Math.pow(1 + 0.1 * shear, -2),
-    2
-  );
+  const latRad = (latVal * Math.PI) / 180;
+  const f = 2 * OMEGA * Math.sin(latRad);
+  const etaAbs = Math.abs(f + (Number(zeta850) || 0));
+  const gpi =
+    Math.pow(1e5 * etaAbs, 1.5) *
+    Math.pow(rh600Val / 50, 3) *
+    Math.pow(vMpi10mMs / 70, 3) *
+    Math.pow(1 + 0.1 * shearVal, -2);
 
-  const haloclineDeltaS = Math.max(0, (Number(salinity50) || 34.5) - (Number(salinitySfc) || 33.8));
-  const barrierLayerBonus = clamp(haloclineDeltaS * 8, 0, 14);
-  const riScoreRaw =
-    clamp((estTchp - 35) * 0.55, -15, 32) +
-    clamp((rh - 55) * 0.75, -18, 24) +
-    clamp((15 - shear) * 2.1, -28, 24) +
-    clamp((Ts - 26.5) * 6.5, -15, 18) +
-    barrierLayerBonus;
-  const riProbabilityPct = round(clamp(riScoreRaw * latFactor, 2, 94), 0);
-  const genesisProbabilityPct = round(
-    clamp((1 - Math.exp(-gpi / 18)) * 92 * (Math.abs(latDeg) < 3.5 ? 0.15 : 1), 2, 95),
-    0
-  );
-
-  let category = 'Sub-Threshold / Disturbance';
-  let alertColor = '#38bdf8';
-  if (mpiKnots >= 120) {
-    category = 'Super Cyclonic Storm (IMD SuCS / Cat 4–5)';
-    alertColor = '#ef4444';
-  } else if (mpiKnots >= 90) {
-    category = 'Extremely Severe Cyclonic Storm (ESCS / Cat 3)';
-    alertColor = '#f97316';
-  } else if (mpiKnots >= 64) {
-    category = 'Very Severe Cyclonic Storm (VSCS / Cat 1–2)';
-    alertColor = '#f59e0b';
-  } else if (mpiKnots >= 48) {
-    category = 'Severe Cyclonic Storm (SCS)';
-    alertColor = '#eab308';
-  } else if (mpiKnots >= 34) {
-    category = 'Cyclonic Storm (CS)';
-    alertColor = '#22d3ee';
-  } else if (mpiKnots >= 28) {
-    category = 'Deep Depression';
-    alertColor = '#60a5fa';
+  let gpiTier = 'Low';
+  let gpiReason = 'Weak Climatological Genesis Support';
+  const equatorialCapped = absLat < 4;
+  if (equatorialCapped) {
+    gpiTier = 'Very Low';
+    gpiReason = 'Insufficient Coriolis Force (|φ| < 4°)';
+  } else if (gpi > 25) {
+    gpiTier = 'Very High';
+    gpiReason = 'Strong Climatological Genesis Support';
+  } else if (gpi >= 10) {
+    gpiTier = 'High';
+    gpiReason = 'Favorable Genesis Potential';
+  } else if (gpi >= 2) {
+    gpiTier = 'Moderate';
+    gpiReason = 'Moderate Climatological Genesis Support';
   }
 
+  const zRi =
+    -2.5 +
+    0.025 * (tchpVal - 50) +
+    0.06 * (rh600Val - 65) -
+    0.35 * (shearVal - 6.0) +
+    0.03 * (mpiKt - 100);
+  let riEnvPct = 100 / (1 + Math.exp(-clamp(zRi, -20, 20)));
+  const riShearCapped = shearVal > 12.5;
+  if (riShearCapped) riEnvPct = Math.min(riEnvPct, 15);
+
+  const dS50 = deltaS50 !== null && Number.isFinite(Number(deltaS50)) ? Number(deltaS50) : Number(salinity50) - Number(salinitySfc);
+  const bltVal = Number.isFinite(Number(blt)) ? Math.max(0, Number(blt)) : 0;
+
+  let coldWakeRisk = 'Moderate';
+  if (d26Val > 70 || (bltVal > 15 && dS50 > 0.5)) coldWakeRisk = 'Low';
+  else if (d26Val < 40 && bltVal < 10) coldWakeRisk = 'High';
+
+  let category = 'Sub-Cyclonic / Low Thermodynamic Ceiling';
+  if (mpiKt >= 137) category = 'Super Cyclonic Storm (Cat 5 Ceiling)';
+  else if (mpiKt >= 120) category = 'Super Cyclonic Storm (Cat 4 Ceiling)';
+  else if (mpiKt >= 96) category = 'Extremely Severe Cyclonic Storm (ESCS / Cat 3)';
+  else if (mpiKt >= 64) category = 'Very Severe Cyclonic Storm (VSCS / Cat 1)';
+  else if (mpiKt >= 48) category = 'Severe Cyclonic Storm (SCS Ceiling)';
+  else if (mpiKt >= 34) category = 'Cyclonic Storm (CS Ceiling)';
+  else if (mpiKt >= 28) category = 'Deep Depression (DD Ceiling)';
+
+  let fuelLabel = 'Insufficient (< 30 kJ/cm²)';
+  if (tchpVal >= 120) fuelLabel = 'Extreme Core Fuel (≥ 120 kJ/cm²)';
+  else if (tchpVal >= 80) fuelLabel = 'High Cyclone Fuel (80–120 kJ/cm²)';
+  else if (tchpVal >= 50) fuelLabel = 'Moderate Sustaining Fuel (50–80 kJ/cm²)';
+  else if (tchpVal >= 30) fuelLabel = 'Marginal Fuel (30–50 kJ/cm²)';
+
   return {
-    tchpKjCm2: estTchp,
-    d26Meters: round(depth26, 1),
-    d20Meters: round(depth20, 1),
-    mpiKnots,
-    mpiKmh,
-    centralPressureHpa,
-    gpi,
-    genesisProbabilityPct,
-    riProbabilityPct,
-    carnotEfficiencyPct: round(efficiency * 100, 1),
-    haloclineDeltaS: round(haloclineDeltaS, 2),
-    coldWakeCoolingRisk:
-      depth26 < 35 ? 'High (Shallow Thermocline Upwelling)' : depth26 < 70 ? 'Moderate' : 'Low (Deep Warm Core Fuel)',
+    lon,
+    hasActiveCyclone,
+    activeCyclone,
+    mpiLabel: 'Theoretical Intensity Ceiling (MPI) — NOT an active storm warning',
+    tchp: round(tchpVal, 2),
+    fuelLabel,
+    d26: round(d26Val, 1),
+    d20: round(d20Val, 1),
+    mpiGradMs: round(vGradMs, 1),
+    mpiMs: round(vMpi10mMs, 1),
+    mpiKt: round(mpiKt, 1),
+    mpiKmh: round(mpiKmh, 1),
+    minCentralPressureHpa: round(minPressureHpa, 0),
     category,
-    alertColor,
+    carnotEfficiencyPct: round(carnotEfficiencyPct, 1),
+    gpi: round(gpi, 2),
+    gpiTier,
+    gpiReason,
+    equatorialCapped,
+    riDisplay: hasActiveCyclone ? `${Math.round(riEnvPct)}%` : 'N/A — No Active Vortex',
+    riEnvironmentScorePct: Math.round(riEnvPct),
+    riShearCapped,
+    coldWakeRisk,
+    deltaS50: round(dS50, 2),
+    blt: round(bltVal, 1),
+    ild,
+    mld,
   };
 }
 
-export function extractArgoAbyssalPlume(argoProfile) {
-  const levels = argoProfile?.profile || argoProfile?.levels || [];
-  const deep = levels
-    .filter((l) => Number.isFinite(l.depth) && l.depth >= 1000 && Number.isFinite(l.temperature ?? l.temp))
-    .sort((a, b) => a.depth - b.depth);
+export function extractArgoAbyssalPlume(argoProfile, volcano = null) {
+  const pts = argoProfile?.profile || argoProfile?.levels || argoProfile?.physics?.levels || [];
+  const valid = pts
+    .filter((p) => p && Number.isFinite(Number(p.depth)) && Number.isFinite(Number(p.temp ?? p.temperature)))
+    .sort((a, b) => Number(a.depth) - Number(b.depth));
 
-  if (deep.length === 0) {
+  if (!valid.length || !Number.isFinite(argoProfile?.lat) || !Number.isFinite(argoProfile?.lon)) {
     return {
       available: false,
+      inRange: false,
+      distanceKm: null,
       deepestDepthM: null,
       deepestTempC: null,
-      expectedBaselineTempC: null,
-      abyssalTempAnomalyC: 0,
-      thermalPlumeStatus: 'No deep levels (>=1000m)',
+      deltaThetaC: null,
+      status: 'No Argo CTD profile attached',
     };
   }
 
-  const deepest = deep[deep.length - 1];
-  const z = deepest.depth;
-  const tMeas = deepest.temperature ?? deepest.temp;
-  const knots = [
-    [1000, 6.2],
-    [1400, 4.6],
-    [1700, 3.5],
-    [2000, 2.7],
-    [3000, 1.7],
-  ];
-  let expectedT = 1.7;
-  if (z <= knots[0][0]) expectedT = knots[0][1];
-  else {
-    for (let i = 0; i < knots.length - 1; i++) {
-      if (z >= knots[i][0] && z <= knots[i + 1][0]) {
-        const f = (z - knots[i][0]) / (knots[i + 1][0] - knots[i][0]);
-        expectedT = knots[i][1] + f * (knots[i + 1][1] - knots[i][1]);
-        break;
-      }
-    }
+  const floatMaxDepth = Number(valid[valid.length - 1].depth);
+  const vDepth = Number(volcano?.ventDepthM ?? 2000);
+  const distKm = volcano ? haversineKm(argoProfile.lat, argoProfile.lon, volcano.lat, volcano.lon) : 0;
+
+  if (distKm > 100) {
+    return {
+      available: false,
+      inRange: false,
+      distanceKm: round(distKm, 1),
+      deepestDepthM: round(floatMaxDepth, 1),
+      deepestTempC: round(Number(valid[valid.length - 1].temp ?? valid[valid.length - 1].temperature), 3),
+      deltaThetaC: null,
+      status: `Out of Sensor Range (${Math.round(distKm)} km > 100 km)`,
+    };
   }
-  const deltaT = round(tMeas - expectedT, 2);
-  const status =
-    deltaT >= 1.2 ? 'Active Hydrothermal Plume' : deltaT >= 0.45 ? 'Mild Geothermal Warming' : 'Normal Deep Baseline';
+
+  if (floatMaxDepth < Math.max(0, vDepth - 400)) {
+    return {
+      available: false,
+      inRange: true,
+      distanceKm: round(distKm, 1),
+      deepestDepthM: round(floatMaxDepth, 1),
+      deepestTempC: round(Number(valid[valid.length - 1].temp ?? valid[valid.length - 1].temperature), 3),
+      deltaThetaC: null,
+      status: `Insufficient Depth (${Math.round(floatMaxDepth)} m vs vent ${vDepth} m)`,
+    };
+  }
+
+  const deepest = valid[valid.length - 1];
+  const z = Number(deepest.depth);
+  const t = Number(deepest.temp ?? deepest.temperature);
+  const climT = z >= 2500 ? 1.75 : z >= 1500 ? 1.75 + ((2500 - z) / 1000) * 2.1 : 2.0 + 25 * Math.exp(-z / 360);
+  const dt = t - climT;
 
   return {
     available: true,
+    inRange: true,
+    distanceKm: round(distKm, 1),
     deepestDepthM: round(z, 1),
-    deepestTempC: round(tMeas, 2),
-    expectedBaselineTempC: round(expectedT, 2),
-    abyssalTempAnomalyC: Math.max(0, deltaT),
-    rawAnomalyC: deltaT,
-    thermalPlumeStatus: status,
+    deepestTempC: round(t, 3),
+    deltaThetaC: round(dt, 3),
+    status: dt > 0.05 ? `Plume Δθ +${dt.toFixed(2)}°C (In Range)` : `Normal Baseline (${Math.round(distKm)} km)`,
   };
 }
 
 export function computeVolcanoModel({
   volcanoId = 'barren-island',
-  observerLat = 12.0,
-  observerLon = 85.0,
-  vtQuakesPerDay = 6,
-  maxMagnitude = 3.6,
-  upliftCm = 4.5,
-  tiltUrad = 12.0,
+  observerLat = 12,
+  observerLon = 85,
+  simulationMode = false,
+  liveSeismic = null,
+  livePlume = null,
+  liveAlert = null,
+  simQuakes30d = 0,
+  simMaxMagnitude = 0,
+  upliftCm = 0,
+  tiltUrad = 0,
   chamberDepthKm = 4.5,
-  so2FluxTonnesDay = 350,
-  abyssalTempAnomalyC = 0.05,
+  so2FluxTonnesDay = 0,
+  simPlumeDeltaTheta = 0,
   ventDepthM = null,
   oceanDepthM = null,
-} = {}) {
-  const selected = INDIAN_OCEAN_VOLCANOES.find((v) => v.id === volcanoId) || INDIAN_OCEAN_VOLCANOES[0];
-  const distKm = Math.round(haversineKm(observerLat, observerLon, selected.lat, selected.lon));
-  const bearing = bearingDeg(observerLat, observerLon, selected.lat, selected.lon);
+}) {
+  const cat = INDIAN_OCEAN_VOLCANOES.find((v) => v.id === volcanoId) || INDIAN_OCEAN_VOLCANOES[0];
+  const vDepth = finiteOrNull(ventDepthM) !== null ? clamp(finiteOrNull(ventDepthM), 0, 6000) : cat.ventDepthM;
+  const hOcean = clamp(finiteOrNull(oceanDepthM) ?? cat.oceanDepthM, 50, 6000);
+  const dKm = clamp(finiteOrNull(chamberDepthKm) ?? 4.5, 0.5, 25);
 
-  const zVent = clamp(Number(ventDepthM ?? selected.ventDepthM ?? 0), 0, 6000);
-  const hOcean = clamp(Number(oceanDepthM ?? selected.oceanDepthM ?? 1500), 10, 6000);
-  const vt = clamp(Number(vtQuakesPerDay) || 0, 0, 500);
-  const mag = clamp(Number(maxMagnitude) || 0, 0, 8.5);
-  const upliftM = clamp(Number(upliftCm) || 0, 0, 250) / 100;
-  const tilt = clamp(Number(tiltUrad) || 0, 0, 500);
-  const dChamberM = clamp(Number(chamberDepthKm) || 4.0, 0.5, 30) * 1000;
-  const so2 = clamp(Number(so2FluxTonnesDay) || 0, 0, 25000);
-  const dT = clamp(Number(abyssalTempAnomalyC) || 0, -0.5, 10);
+  const seismicLive = Boolean(liveSeismic?.live);
+  const n30 = simulationMode ? Math.max(0, Math.round(Number(simQuakes30d) || 0)) : (seismicLive ? liveSeismic.n30d : null);
+  const n7 = simulationMode ? Math.round((n30 / 30) * 7) : (seismicLive ? liveSeismic.n7d : null);
+  const mMax = simulationMode ? (n30 > 0 ? clamp(Number(simMaxMagnitude) || 2.5, 0, 9.5) : null) : (seismicLive ? liveSeismic.maxMagnitude : null);
 
-  const deltaVm3 = (Math.PI * upliftM * dChamberM * dChamberM) / 0.75;
-  const deltaVMillionM3 = round(deltaVm3 / 1e6, 2);
-  const effRadiusM = Math.max(250, 0.22 * dChamberM);
-  const chamberOverpressureMpa = round(((1.5e10 * deltaVm3) / (Math.PI * effRadiusM ** 3)) * 1e-6, 2);
-
-  const dailyEnergyJ = vt * Math.pow(10, 4.8 + 1.5 * mag);
-  const logEnergy = round(dailyEnergyJ > 0 ? Math.log10(dailyEnergyJ) : 0, 2);
-
-  const hydrostaticMPa = round(0.1013 + (1028 * GRAVITY * zVent) / 1e6, 2);
-  const pressureSuppression = clamp(1 - hydrostaticMPa / 30.0, 0.12, 1.0);
-  const phreatomagmaticZone =
-    zVent === 0
-      ? 'Subaerial / Flank Contact (Surtseyan Risk)'
-      : hydrostaticMPa < 10
-        ? 'Shallow Phreatomagmatic Explosive (<1000m)'
-        : hydrostaticMPa < 29.8
-          ? 'Transitional Deep Submarine'
-          : 'Supercritical Hydrothermal Suppression (>29.8 MPa)';
-
-  const seismicTerm = clamp((vt / 45) * 28 + Math.max(0, mag - 2.0) * 6.5, 0, 38);
-  const deformTerm = clamp(((upliftM * 100) / 20) * 22 + (tilt / 45) * 14, 0, 32);
-  const degasTerm = clamp((so2 / 2500) * 22 + dT * 4.5, 0, 24);
-  const eruptionProbPct = round(clamp(seismicTerm + deformTerm + degasTerm, 1, 96), 0);
-
-  const expectedVei = round(
-    clamp(pressureSuppression * clamp(1.2 + Math.log10(Math.max(1, deltaVMillionM3 + 1)) * 1.1 + so2 / 4000, 0, 5.5), 0, 6),
-    1
-  );
-
-  const tsunamiSpeedMs = round(Math.sqrt(GRAVITY * hOcean), 1);
-  const tsunamiSpeedKmh = round(tsunamiSpeedMs * 3.6, 1);
-  const tsunamiEtaMinutes = tsunamiSpeedMs > 0 ? round((distKm * 1000) / tsunamiSpeedMs / 60, 1) : null;
-
-  let alertLevel = 'NORMAL';
-  let alertColor = '#4ade80';
-  if (eruptionProbPct >= 70) {
-    alertLevel = 'WARNING (Eruption Imminent)';
-    alertColor = '#ef4444';
-  } else if (eruptionProbPct >= 45) {
-    alertLevel = 'WATCH (Elevated Unrest)';
-    alertColor = '#f97316';
-  } else if (eruptionProbPct >= 22) {
-    alertLevel = 'ADVISORY (Anomalous Signals)';
-    alertColor = '#eab308';
+  let energyDisplay = 'Seismic Feed Offline';
+  let equivMag = null;
+  let swarmAccel = null;
+  if (n30 !== null) {
+    if (n30 === 0) {
+      energyDisplay = '0 J';
+      swarmAccel = 0;
+    } else {
+      const E = n30 * Math.pow(10, 4.8 + 1.5 * Math.max(0, (mMax ?? 2.5) - 0.35));
+      const logE = Math.log10(E);
+      equivMag = round((logE - 4.8) / 1.5, 2);
+      energyDisplay = `${E.toExponential(2)} J (10^${round(logE, 2)} J)`;
+      swarmAccel = round((n7 / 7) / Math.max(0.1, n30 / 30), 2);
+    }
   }
 
+  // Corrected boiling regimes
+  const pHydroMpa = 0.101325 + (RHO_DEEP * GRAVITY * Math.max(0, vDepth)) / 1e6;
+  let boilingZone = 'Subaerial (Atmospheric — Explosive Potential)';
+  let explosivitySuppressed = false;
+  if (vDepth > 0 && vDepth <= 100) boilingZone = 'Surtseyan / Phreatomagmatic Explosive Zone';
+  else if (vDepth > 100 && vDepth <= 500) boilingZone = 'Transitional Gas-Driven Explosive Zone';
+  else if (vDepth > 500 && vDepth <= 2950) {
+    boilingZone = 'High-Pressure Suppressed Boiling (Effusive Pillow Lava)';
+    explosivitySuppressed = true;
+  } else if (vDepth > 2950) {
+    boilingZone = 'Supercritical Regime (Boiling Physically Impossible)';
+    explosivitySuppressed = true;
+  }
+
+  // Mogi ONLY when Simulation Mode active
+  let deltaVolumeM3 = null;
+  let overpressureMPa = null;
+  let predictedMaxTiltUrad = null;
+  if (simulationMode) {
+    const nu = 0.25;
+    const mu = 10e9;
+    const aM = 1000;
+    const dhM = clamp(Number(upliftCm) || 0, 0, 500) / 100;
+    const dM = dKm * 1000;
+    deltaVolumeM3 = Math.round((Math.PI * dhM * dM * dM) / (1 - nu));
+    predictedMaxTiltUrad = round(((0.858 * (1 - nu) * deltaVolumeM3) / (Math.PI * dM ** 3)) * 1e6, 1);
+    overpressureMPa = round(((mu * deltaVolumeM3) / (Math.PI * aM ** 3)) / 1e6, 2);
+  }
+
+  // Active sensors risk weighted average
+  const activeSignals = [];
+  if (n30 !== null) {
+    const seisScore =
+      n30 === 0
+        ? 0
+        : clamp(
+            15 * Math.max(0, (mMax ?? 2) - 2.5) +
+              10 * Math.log(1 + (n7 ?? 0)) +
+              10 * Math.max(0, (swarmAccel ?? 0) - 1.5),
+            0,
+            100
+          );
+    activeSignals.push({ score: seisScore, weight: 0.55 });
+  }
+  const activeDt = simulationMode ? Number(simPlumeDeltaTheta) : (livePlume?.available ? livePlume.deltaThetaC : null);
+  if (activeDt !== null && Number.isFinite(activeDt)) {
+    activeSignals.push({ score: clamp((activeDt - 0.03) * 400, 0, 100), weight: 0.35 });
+  }
+  if (liveAlert?.score != null && liveAlert?.weight > 0) {
+    activeSignals.push({ score: liveAlert.score, weight: liveAlert.weight });
+  }
+  if (simulationMode) {
+    const defS = clamp((Number(upliftCm) / 25) * 80 + (Number(so2FluxTonnesDay) / 3000) * 20, 0, 100);
+    activeSignals.push({ score: defS, weight: 0.4 });
+  }
+
+  let riskPct = null;
+  let riskDisplay = 'Unmonitored / Feed Offline';
+  let status = 'SENSORS OFFLINE';
+  let estVei = 'N/A (Feed Offline)';
+  if (activeSignals.length > 0) {
+    const wSum = activeSignals.reduce((s, x) => s + x.weight, 0);
+    const raw = wSum > 0 ? activeSignals.reduce((s, x) => s + x.weight * x.score, 0) / wSum : 0;
+    const allZero = !simulationMode && activeSignals.every((s) => s.score === 0);
+    riskPct = Math.round(raw);
+    if (allZero || raw < 5) {
+      riskDisplay = '< 5% — Background / Quiet';
+      status = 'BACKGROUND / QUIET';
+      estVei = 'N/A (No Unrest)';
+    } else if (raw >= 70) {
+      riskDisplay = `${riskPct}% — High Unrest`;
+      status = 'WARNING';
+      estVei = explosivitySuppressed ? 'Effusive (Suppressed)' : 'Est. VEI 3–4';
+    } else if (raw >= 45) {
+      riskDisplay = `${riskPct}% — Watch`;
+      status = 'WATCH';
+      estVei = explosivitySuppressed ? 'Effusive Potential' : 'Est. VEI 2–3';
+    } else {
+      riskDisplay = `${riskPct}% — Advisory`;
+      status = 'ADVISORY';
+      estVei = 'Est. VEI 1–2';
+    }
+  }
+
+  const cMs = Math.sqrt(GRAVITY * hOcean);
+  const cKmh = cMs * 3.6;
+  const distanceKm = haversineKm(cat.lat, cat.lon, observerLat, observerLon);
+  const bearing = bearingDeg(cat.lat, cat.lon, observerLat, observerLon);
+  const etaMinutes = (distanceKm / Math.max(1, cKmh)) * 60;
+  const activeExplosive = Boolean(riskPct !== null && riskPct >= 45 && vDepth < 500 && !explosivitySuppressed);
+  const tsunamiPotential = activeExplosive ? 'Elevated — Shallow Explosive Unrest' : 'Negligible';
+
   return {
-    volcano: { ...selected, distanceKm: distKm, bearingDeg: bearing },
-    eruptionProbPct,
-    alertLevel,
-    alertColor,
-    expectedVei,
-    mogiVolumeMillionM3: deltaVMillionM3,
-    chamberOverpressureMpa,
-    dailySeismicLogEnergy: logEnergy,
-    hydrostaticMPa,
-    phreatomagmaticZone,
-    tsunamiSpeedMs,
-    tsunamiSpeedKmh,
-    tsunamiEtaMinutes,
-    tsunamiHazard:
-      zVent < 800 && eruptionProbPct >= 45
-        ? 'Elevated (Subaerial Flank Collapse / Shallow Caldera Risk)'
-        : 'Low (Deep Hydrostatic Containment)',
+    simulationMode,
+    volcano: {
+      ...cat,
+      ventDepthM: vDepth,
+      oceanDepthM: hOcean,
+      distanceKm: round(distanceKm, 1),
+      bearingDeg: Math.round(bearing),
+    },
+    seismic: {
+      live: seismicLive,
+      status: liveSeismic?.status || (simulationMode ? 'SIMULATED' : 'Seismic Feed Offline'),
+      n30d: n30,
+      n7d: n7,
+      maxMagnitude: mMax,
+      swarmAcceleration: swarmAccel,
+      energyDisplay,
+      equivMag,
+    },
+    hydrostatic: {
+      pressureMpa: round(pHydroMpa, 2),
+      criticalPressureMpa: CRITICAL_PRESSURE_MPA,
+      zone: boilingZone,
+      explosivitySuppressed,
+    },
+    mogi: {
+      active: simulationMode,
+      deltaVolumeM3,
+      overpressureMPa,
+      predictedMaxTiltUrad,
+      upliftCm: simulationMode ? upliftCm : null,
+      tiltUrad: simulationMode ? tiltUrad : null,
+      so2FluxTonnesDay: simulationMode ? so2FluxTonnesDay : null,
+    },
+    riskPct,
+    riskDisplay,
+    status,
+    estVei,
+    tsunami: {
+      potential: tsunamiPotential,
+      celerityMs: round(cMs, 1),
+      celerityKmh: round(cKmh, 1),
+      etaMinutes: round(etaMinutes, 1),
+      etaLabel: 'First-Order Constant-Depth Estimate',
+      midOceanRidgeNote:
+        vDepth >= 1500
+          ? `Deep mid-ocean ridge eruptions at ${vDepth} m rarely generate tsunamis.`
+          : null,
+    },
   };
 }

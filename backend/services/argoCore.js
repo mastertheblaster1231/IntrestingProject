@@ -8,7 +8,141 @@ import {
   pickCycle,
   relativeDays,
 } from './erddap.js';
-import { availability, round, sanitize, sanitizeWithQc } from './sanitize.js';
+import {
+  availability,
+  classifyQc,
+  pickAdjustedOrRaw,
+  round,
+  sanitize,
+  sanitizeWithQc,
+} from './sanitize.js';
+
+/** WMO Code Table 1770 instrument type descriptions (subset of active Argo fleet). */
+const WMO_INST_DESCRIPTIONS = {
+  '831': 'PALACE',
+  '840': 'PROVOR',
+  '841': 'PROVOR (Argo/MT)',
+  '843': 'POPS',
+  '844': 'ARVOR Profiling Float',
+  '846': 'APEX Profiling Float',
+  '847': 'APEX-D / Deep APEX',
+  '848': 'APEX-S / SBE',
+  '850': 'SOLO',
+  '851': 'SOLO-II',
+  '853': 'SOLO-D',
+  '858': 'NINJA',
+  '863': 'NAVIS Profiling Float',
+  '869': 'ARVOR-D / Deep ARVOR',
+  '871': 'NOVA',
+  '874': 'ARVOR-C / Coastal',
+  '876': 'PROVOR-III',
+  '877': 'PROVOR-IV',
+};
+
+function formatHardwareMetadata(sampleRow, levels = []) {
+  const rawType = String(sampleRow?.platform_type || '').trim() || null;
+  const wmoType = String(sampleRow?.wmo_inst_type || '').trim() || null;
+  const dataCenter = String(sampleRow?.data_center || '').trim() || null;
+  const projectName = String(sampleRow?.project_name || '').trim() || null;
+  const serialNo = String(sampleRow?.float_serial_no || '').trim() || null;
+  const direction = String(sampleRow?.direction || '').trim() || null;
+  const dataMode = String(sampleRow?.data_mode || 'R').trim().toUpperCase();
+
+  const wmoLabel = wmoType ? WMO_INST_DESCRIPTIONS[wmoType] : null;
+  let platformLabel = wmoLabel || (rawType ? `${rawType} Profiling Float` : 'Argo Profiling Float');
+  if (rawType && wmoLabel && !wmoLabel.toUpperCase().includes(rawType.toUpperCase())) {
+    platformLabel = `${rawType} (${wmoLabel})`;
+  } else if (rawType && !wmoLabel) {
+    platformLabel = `${rawType} Profiling Float`;
+  }
+
+  const sensors = [];
+  if (levels.some((l) => l.pres != null)) sensors.push('CTD_PRES');
+  if (levels.some((l) => l.temp != null)) sensors.push('CTD_TEMP');
+  if (levels.some((l) => l.psal != null)) sensors.push('CTD_CNDC');
+
+  const modeLabel =
+    dataMode === 'D'
+      ? 'Delayed-Mode Adjusted (D)'
+      : dataMode === 'A'
+        ? 'Real-Time Adjusted (A)'
+        : 'Real-Time Unadjusted (R)';
+
+  return {
+    platform_type: rawType,
+    wmo_inst_type: wmoType,
+    data_centre: dataCenter,
+    project_name: projectName,
+    float_serial_no: serialNo,
+    direction,
+    data_mode: dataMode,
+    data_mode_label: modeLabel,
+    platform_label: platformLabel,
+    sensors,
+  };
+}
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+function bearingDeg(lat1, lon1, lat2, lon2) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const phi1 = toRad(lat1);
+  const phi2 = toRad(lat2);
+  const dLambda = toRad(lon2 - lon1);
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function computeDriftVelocityFromRows(rows, targetCycle) {
+  const byCycle = new Map();
+  for (const r of rows) {
+    const cyc = Number(r.cycle_number);
+    const lat = Number(r.latitude);
+    const lon = Number(r.longitude);
+    const ms = r.time ? new Date(r.time).getTime() : NaN;
+    if (!Number.isFinite(cyc) || !Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(ms)) {
+      continue;
+    }
+    if (!byCycle.has(cyc)) {
+      byCycle.set(cyc, { cycle: cyc, lat, lon, time: r.time, ms });
+    }
+  }
+
+  const ordered = Array.from(byCycle.values()).sort((a, b) => a.cycle - b.cycle);
+  const idx = ordered.findIndex((c) => c.cycle === targetCycle);
+  if (idx <= 0) return null;
+
+  const prev = ordered[idx - 1];
+  const curr = ordered[idx];
+  const dtSec = (curr.ms - prev.ms) / 1000;
+  if (!(dtSec > 3600) || dtSec > 45 * 86400) return null;
+
+  const distM = haversineMeters(prev.lat, prev.lon, curr.lat, curr.lon);
+  const speedMs = distM / dtSec;
+  if (!Number.isFinite(speedMs) || speedMs > 3.5) return null;
+
+  return {
+    speed_ms: round(speedMs, 4),
+    direction_deg: round(bearingDeg(prev.lat, prev.lon, curr.lat, curr.lon), 1),
+    distance_km: round(distM / 1000, 2),
+    dt_days: round(dtSec / 86400, 2),
+    from_cycle: prev.cycle,
+    to_cycle: curr.cycle,
+    nominal_parking_depth_m: 1000,
+    formula: 'v_drift = (pos(t_k) - pos(t_{k-1})) / (t_k - t_{k-1})',
+    source: 'IFREMER Argo Trajectory (1000 m Parking Drift)',
+  };
+}
 
 /**
  * Core Argo physics — the ArgoFloats dataset on Ifremer ERDDAP.
@@ -124,16 +258,29 @@ export async function fetchCoreProfile(
       CORE_BASE,
       [
         'platform_number',
+        'project_name',
+        'data_center',
+        'data_mode',
+        'platform_type',
+        'wmo_inst_type',
+        'float_serial_no',
+        'direction',
         'cycle_number',
         'time',
         'latitude',
         'longitude',
         'pres',
-        'temp',
-        'psal',
         'pres_qc',
+        'pres_adjusted',
+        'pres_adjusted_qc',
+        'temp',
         'temp_qc',
+        'temp_adjusted',
+        'temp_adjusted_qc',
+        'psal',
         'psal_qc',
+        'psal_adjusted',
+        'psal_adjusted_qc',
       ],
       [
         C.eqStr('platform_number', pid),
@@ -155,24 +302,59 @@ export async function fetchCoreProfile(
 
     const targetCycle = pickCycle(rows, atTime);
     const cycleRows = rows.filter((r) => Number(r.cycle_number) === targetCycle);
+    const sampleMetaRow = cycleRows[0] || rows[0] || {};
+    const cycleDataMode = String(sampleMetaRow.data_mode || 'R').trim().toUpperCase();
+
+    const qcAudit = {
+      accepted_flags: ['1', '2'],
+      excluded_qc5_count: 0,
+      excluded_qc8_count: 0,
+      excluded_other_count: 0,
+      adjusted_levels_used: 0,
+      data_mode: cycleDataMode,
+    };
+
+    const trackRejection = (pick) => {
+      if (!pick?.rejected) return;
+      if (pick.qcFlag === '5') qcAudit.excluded_qc5_count += 1;
+      else if (pick.qcFlag === '8') qcAudit.excluded_qc8_count += 1;
+      else if (pick.qcFlag) qcAudit.excluded_other_count += 1;
+    };
 
     const levels = cycleRows
       .map((r) => {
-        const pres = sanitizeWithQc('pres', r);
-        if (pres === null) return null;
+        const mode = r.data_mode || cycleDataMode;
+        const presPick = pickAdjustedOrRaw('pres', r, mode);
+        trackRejection(presPick);
+        if (presPick.value === null) return null;
+
+        const tempPick = pickAdjustedOrRaw('temp', r, mode);
+        const psalPick = pickAdjustedOrRaw('psal', r, mode);
+        trackRejection(tempPick);
+        trackRejection(psalPick);
+
+        if (presPick.usedAdjusted || tempPick.usedAdjusted || psalPick.usedAdjusted) {
+          qcAudit.adjusted_levels_used += 1;
+        }
+
         return {
-          depth: round(pres, 1),
-          pres: round(pres, 1),
-          temp: round(sanitizeWithQc('temp', r), 3),
-          salinity: round(sanitizeWithQc('psal', r), 3),
-          psal: round(sanitizeWithQc('psal', r), 3),
+          depth: round(presPick.value, 1),
+          pres: round(presPick.value, 1),
+          temp: round(tempPick.value, 3),
+          salinity: round(psalPick.value, 3),
+          psal: round(psalPick.value, 3),
+          temp_qc: tempPick.qcFlag,
+          psal_qc: psalPick.qcFlag,
+          pres_qc: presPick.qcFlag,
+          qc_status: classifyQc(tempPick.qcFlag || psalPick.qcFlag),
+          used_adjusted: Boolean(tempPick.usedAdjusted || psalPick.usedAdjusted),
         };
       })
       .filter(Boolean)
       .sort((a, b) => a.depth - b.depth);
 
     if (levels.length === 0) {
-      const err = new Error(`Float ${pid} cycle ${targetCycle} has no levels that pass QC`);
+      const err = new Error(`Float ${pid} cycle ${targetCycle} has no levels that pass QC (1 or 2)`);
       err.code = 'EMPTY_RESULT';
       throw err;
     }
@@ -181,16 +363,46 @@ export async function fetchCoreProfile(
       (r) => r.latitude !== null && r.longitude !== null
     );
 
+    const profileTime = sampleMetaRow.time ?? null;
+    const dataAgeDays = profileTime
+      ? round((Date.now() - new Date(profileTime).getTime()) / 86400000, 1)
+      : null;
+    const dataAgeLabel =
+      dataAgeDays === null
+        ? null
+        : dataAgeDays < 1
+          ? `Cycle #${targetCycle} • ${Math.max(1, Math.round(dataAgeDays * 24))}h ago`
+          : `Cycle #${targetCycle} • ${Math.round(dataAgeDays)} day${Math.round(dataAgeDays) === 1 ? '' : 's'} ago`;
+
+    const profileMaxDepth = levels.length > 0 ? round(levels[levels.length - 1].depth, 1) : null;
+    const hardware = formatHardwareMetadata(sampleMetaRow, levels);
+    const driftVelocity = computeDriftVelocityFromRows(rows, targetCycle);
+
+    const qcBadge =
+      qcAudit.excluded_qc5_count > 0 || qcAudit.excluded_qc8_count > 0
+        ? `QC 1–2 Strict (${qcAudit.excluded_qc5_count} QC5 / ${qcAudit.excluded_qc8_count} QC8 flagged)`
+        : 'QC 1–2 Passed';
+
     return {
       platform_number: pid,
       cycle_number: targetCycle,
-      time: cycleRows[0]?.time ?? null,
+      time: profileTime,
+      data_age_days: dataAgeDays,
+      data_age_label: dataAgeLabel,
       requested_time: atTime,
-      // These were always null before: latitude and longitude were read from
-      // columns that the query never requested. Note this is the position AT
-      // THIS CYCLE, not the float's current position — it drifts between dives.
       lat: withPosition ? round(Number(withPosition.latitude), 4) : null,
       lon: withPosition ? round(Number(withPosition.longitude), 4) : null,
+      profile_max_depth: profileMaxDepth,
+      hardware,
+      platform_type: hardware.platform_type,
+      wmo_inst_type: hardware.wmo_inst_type,
+      data_centre: hardware.data_centre,
+      project_name: hardware.project_name,
+      sensors: hardware.sensors,
+      data_mode: hardware.data_mode,
+      drift_velocity: driftVelocity,
+      qc_audit: qcAudit,
+      qc_badge: qcBadge,
       levels,
       available: availability(levels, ['temp', 'psal']),
       source: 'ifremer-erddap',

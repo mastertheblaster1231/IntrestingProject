@@ -40,6 +40,9 @@ export function SideBySideValidationPanel({ onClose }) {
   const setActiveVariable = useOceanStore((state) => state.setActiveVariable);
   const activeInstrument = useOceanStore(selectActiveInstrument);
   const selectedTimestamp = useOceanStore((state) => state.selectedTimestamp);
+  const modelProvider = useOceanStore((state) => state.modelProvider || 'auto');
+  const setModelProvider = useOceanStore((state) => state.setModelProvider);
+  const snapArgoCycleToIncois = useOceanStore((state) => state.snapArgoCycleToIncois);
 
   // Filter dropdown: 'all' or specific variable key
   const [selectedVarFilter, setSelectedVarFilter] = useState('all');
@@ -206,9 +209,27 @@ export function SideBySideValidationPanel({ onClose }) {
         {/* Provenance Metadata Strip */}
         <div style={styles.provenanceBar}>
           <div style={styles.provenanceItem}>
-            <span style={styles.provenanceDimLabel}>TARGET DEPTH:</span>
+            <span style={styles.provenanceDimLabel}>SELECTED DEPTH:</span>
             <span style={styles.provenanceDimValue}>{provenance.targetDepth} m</span>
           </div>
+          {activeInstrument?.profileMaxDepth != null && (
+            <>
+              <span style={styles.provenanceSep}>•</span>
+              <div style={styles.provenanceItem}>
+                <span style={styles.provenanceDimLabel}>PROFILE MAX:</span>
+                <span style={styles.provenanceDimValue}>{activeInstrument.profileMaxDepth} m</span>
+              </div>
+            </>
+          )}
+          {activeInstrument?.dataAgeLabel && (
+            <>
+              <span style={styles.provenanceSep}>•</span>
+              <div style={styles.provenanceItem}>
+                <span style={styles.provenanceDimLabel}>DATA AGE:</span>
+                <span style={styles.provenanceDimValue}>{activeInstrument.dataAgeLabel}</span>
+              </div>
+            </>
+          )}
           <span style={styles.provenanceSep}>•</span>
           <div style={styles.provenanceItem}>
             <span style={styles.provenanceDimLabel}>OBS ALIGNMENT:</span>
@@ -272,7 +293,37 @@ export function SideBySideValidationPanel({ onClose }) {
           {/* ─────────────────────────────────────────────────────────────
               DATE PICKER / TIMELINE (White Circled Position)
              ───────────────────────────────────────────────────────────── */}
-          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center' }}>
+          {/* ── TIMELINE + MODEL PROVIDER SELECTOR + INCOIS SNAP ─────────── */}
+          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <select
+              value={modelProvider}
+              onChange={(e) => typeof setModelProvider === 'function' && setModelProvider(e.target.value)}
+              style={{ ...styles.selectDropdown, padding: '3px 7px', fontSize: '0.66rem' }}
+              title="Select 4D Ocean Model Cascade Source"
+            >
+              <option value="auto">Auto Cascade (CMEMS→HYCOM)</option>
+              <option value="cmems">CMEMS GLO12 + BGC</option>
+              <option value="hycom">HYCOM Global 3D</option>
+              <option value="incois">INCOIS VAM 3D</option>
+            </select>
+            {modelProvider === 'incois' && modelComparison?.canSnapIncois && modelComparison?.snapTargetDate && (
+              <button
+                type="button"
+                onClick={() => typeof snapArgoCycleToIncois === 'function' && snapArgoCycleToIncois(modelComparison.snapTargetDate)}
+                style={{
+                  background: 'rgba(245, 158, 11, 0.2)',
+                  border: '1px solid #f59e0b',
+                  color: '#fde68a',
+                  borderRadius: 5,
+                  padding: '3px 8px',
+                  fontSize: '0.62rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                ⏱ Snap Argo Cycle to INCOIS Date ({modelComparison.snapTargetDate})
+              </button>
+            )}
             <DateTimePicker compact style={{ minWidth: '310px' }} />
           </div>
         </div>
@@ -303,7 +354,9 @@ export function SideBySideValidationPanel({ onClose }) {
             {displayedVariables.map((v) => {
               const varKey = v.key;
               const obsVal = dynamicObs?.[varKey] ?? modelComparison?.observed?.[varKey];
-              const obsIsAi = Boolean(modelComparison?.aiPredicted?.observed?.[varKey]);
+              const obsIsAi =
+                Boolean(modelComparison?.aiPredicted?.observed?.[varKey]) ||
+                (varKey === 'currentDirection' && obsVal != null && !isNaN(obsVal) && !activeInstrument?.hasAdcp);
               const isSelected = activeVariable === varKey;
               const isMissing = obsVal == null || isNaN(obsVal);
 
@@ -321,8 +374,8 @@ export function SideBySideValidationPanel({ onClose }) {
                     <span style={styles.paramIcon}>{getVariableIcon(varKey)}</span>
                     <span style={styles.paramLabel}>{v.label}</span>
                     {obsIsAi && (
-                      <span style={{ fontSize: '0.52rem', padding: '1px 5px', borderRadius: 4, background: 'rgba(168,85,247,0.22)', border: '1px solid rgba(192,132,252,0.5)', color: '#e9d5ff', fontWeight: 700 }}>
-                        ✨ AI Est.
+                      <span style={{ fontSize: '0.52rem', padding: '1px 5px', borderRadius: 4, background: 'rgba(245,158,11,0.18)', border: '1px solid rgba(251,191,36,0.5)', color: '#fde68a', fontWeight: 700 }} title="Estimated — Not Measured">
+                        Estimated — Not Measured
                       </span>
                     )}
                     {isSelected && <span style={styles.active3dTag}>3D ACTIVE</span>}
@@ -354,13 +407,21 @@ export function SideBySideValidationPanel({ onClose }) {
               <div>
                 <div style={styles.columnTitle}>4D NetCDF Numerical Model</div>
                 <div style={styles.columnSubtitle}>
-                  {modelComparison?.modelSource && modelComparison.modelSource !== 'live-api'
-                    ? `Model: ${modelComparison.modelSource}`
-                    : 'Model: incois_argo_10d_VAM'}
+                  {modelComparison?.modelBadge
+                    ? modelComparison.modelBadge
+                    : modelComparison?.modelAvailable && modelComparison?.modelMatchedTime
+                      ? `Model Date: ${new Date(modelComparison.modelMatchedTime).toISOString().slice(0, 10)} (${modelComparison?.modelSource || 'Matched'})`
+                      : modelComparison?.modelDatasetMaxTime
+                        ? `Unavailable · Latest INCOIS grid: ${modelComparison.modelDatasetMaxTime.slice(0, 10)}`
+                        : modelComparison?.modelSource && modelComparison.modelSource !== 'live-api'
+                          ? `Model: ${modelComparison.modelSource}`
+                          : 'Model: 4D Cascade (CMEMS / HYCOM / INCOIS)'}
                 </div>
               </div>
             </div>
-            <span style={styles.sourceTagMod}>{modelComparison?.modelAvailable !== false ? 'INCOIS GridDAP' : 'Model Unavailable'}</span>
+            <span style={styles.sourceTagMod}>
+              {modelComparison?.modelBadge || (modelComparison?.modelAvailable !== false ? (modelComparison?.modelProvider?.toUpperCase() || 'LIVE MODEL') : 'Model Unavailable')}
+            </span>
           </div>
 
           <div style={styles.metaRow}>
@@ -372,8 +433,14 @@ export function SideBySideValidationPanel({ onClose }) {
           <div style={styles.variableList}>
             {displayedVariables.map((v) => {
               const varKey = v.key;
-              const modelVal = dynamicModel?.[varKey] ?? modelComparison?.model?.[varKey];
-              const modIsAi = Boolean(modelComparison?.aiPredicted?.model?.[varKey]);
+              const modelVal = modelComparison?.modelAvailable !== false
+                ? (dynamicModel?.[varKey] ?? modelComparison?.model?.[varKey])
+                : null;
+              const modIsAi =
+                !isNaN(modelVal) && modelVal != null && (
+                  Boolean(modelComparison?.aiPredicted?.model?.[varKey]) ||
+                  varKey === 'currentDirection'
+                );
               const isSelected = activeVariable === varKey;
               const isMissing = modelVal == null || isNaN(modelVal);
 
@@ -391,8 +458,8 @@ export function SideBySideValidationPanel({ onClose }) {
                     <span style={styles.paramIcon}>{getVariableIcon(varKey)}</span>
                     <span style={styles.paramLabel}>{v.label} (Model)</span>
                     {modIsAi && (
-                      <span style={{ fontSize: '0.52rem', padding: '1px 5px', borderRadius: 4, background: 'rgba(168,85,247,0.22)', border: '1px solid rgba(192,132,252,0.5)', color: '#e9d5ff', fontWeight: 700 }}>
-                        ✨ AI Est.
+                      <span style={{ fontSize: '0.52rem', padding: '1px 5px', borderRadius: 4, background: 'rgba(245,158,11,0.18)', border: '1px solid rgba(251,191,36,0.5)', color: '#fde68a', fontWeight: 700 }} title="Estimated — Not Measured">
+                        Estimated — Not Measured
                       </span>
                     )}
                     {isSelected && <span style={styles.active3dTag}>3D ACTIVE</span>}
@@ -400,8 +467,17 @@ export function SideBySideValidationPanel({ onClose }) {
 
                   <div style={styles.paramValueRow}>
                     {isMissing ? (
-                      <span style={styles.missingModelBadge} title="Numerical model grid point lacks this variable">
-                        Model Unavailable
+                      <span
+                        style={{
+                          ...styles.missingModelBadge,
+                          color: (varKey === 'chlorophyll' || varKey === 'dissolvedOxygen') && modelComparison?.modelAvailable && !modelComparison?.modelBgcInModel ? '#94a3b8' : '#f87171',
+                          background: (varKey === 'chlorophyll' || varKey === 'dissolvedOxygen') && modelComparison?.modelAvailable && !modelComparison?.modelBgcInModel ? 'rgba(148,163,184,0.1)' : 'rgba(239,68,68,0.1)',
+                        }}
+                        title="Numerical model status for this variable"
+                      >
+                        {(varKey === 'chlorophyll' || varKey === 'dissolvedOxygen') && modelComparison?.modelAvailable && !modelComparison?.modelBgcInModel
+                          ? 'Not in Physics Model'
+                          : 'Model Unavailable'}
                       </span>
                     ) : (
                       <span style={styles.paramNumberMod}>
@@ -435,17 +511,46 @@ export function SideBySideValidationPanel({ onClose }) {
           {displayedVariables.map((v) => {
             const varKey = v.key;
             const obsVal = dynamicObs?.[varKey] ?? modelComparison?.observed?.[varKey];
-            const modelVal = dynamicModel?.[varKey] ?? modelComparison?.model?.[varKey];
-            const delta = dynamicDelta?.[varKey] ?? modelComparison?.delta?.[varKey];
+            const modelVal = modelComparison?.modelAvailable !== false
+              ? (dynamicModel?.[varKey] ?? modelComparison?.model?.[varKey])
+              : null;
+            const delta = modelComparison?.modelAvailable !== false
+              ? (dynamicDelta?.[varKey] ?? modelComparison?.delta?.[varKey])
+              : null;
             const isMissing = obsVal == null || modelVal == null || isNaN(obsVal) || isNaN(modelVal);
             const rating = getAgreementRating(varKey, delta);
+            const isCtdVar = varKey === 'temperature' || varKey === 'salinity';
+            const obsIsEst =
+              !isCtdVar &&
+              (Boolean(modelComparison?.aiPredicted?.observed?.[varKey]) ||
+                varKey === 'currentSpeed' ||
+                varKey === 'currentDirection' ||
+                !activeInstrument?.hasBgc);
+            const residualBadgeText = isCtdVar
+              ? 'In-Situ Validation (CTD vs Model)'
+              : obsIsEst
+                ? 'Est. vs Model'
+                : 'In-Situ Validation (BGC-Argo vs Model)';
 
             return (
               <div key={`delta-${varKey}`} style={styles.deltaCard}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4, gap: 6, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span>{getVariableIcon(varKey)}</span>
                     <span style={{ fontWeight: 600, color: '#f8fafc', fontSize: '0.72rem' }}>{v.label}</span>
+                    <span
+                      style={{
+                        fontSize: '0.52rem',
+                        padding: '1px 5px',
+                        borderRadius: 4,
+                        background: isCtdVar ? 'rgba(16,185,129,0.16)' : obsIsEst ? 'rgba(245,158,11,0.16)' : 'rgba(56,189,248,0.16)',
+                        border: `1px solid ${isCtdVar ? 'rgba(52,211,153,0.45)' : obsIsEst ? 'rgba(251,191,36,0.45)' : 'rgba(56,189,248,0.45)'}`,
+                        color: isCtdVar ? '#6ee7b7' : obsIsEst ? '#fde68a' : '#7dd3fc',
+                        fontWeight: 700,
+                      }}
+                    >
+                      {residualBadgeText}
+                    </span>
                   </div>
                   <span
                     style={{

@@ -35,6 +35,7 @@ export function SelectedLocationOverlay() {
         lat,
         lon,
         depth: activeInstrumentDepth ?? activeInstrument.depthMeters ?? activeInstrument.depth ?? prev?.depth ?? 0,
+        profileMaxDepth: activeInstrument.profileMaxDepth ?? activeInstrument.rawProfile?.profileMaxDepth ?? prev?.profileMaxDepth ?? null,
         status: activeInstrument.status || prev?.status || "active"
       }));
     }
@@ -169,9 +170,15 @@ export function SelectedLocationOverlay() {
                 <span style={{ fontWeight: 500, fontFamily: "JetBrains Mono, monospace" }}>{formatCoord(location.lon, false)}</span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
-                <span style={{ color: "#94a3b8" }}>Max Depth:</span>
-                <span style={{ fontWeight: 500 }}>{location.depth || "--"} m</span>
+                <span style={{ color: "#94a3b8" }}>Selected Depth:</span>
+                <span style={{ fontWeight: 500, color: "#38bdf8" }}>{location.depth ?? 0} m</span>
               </div>
+              {location.profileMaxDepth != null && (
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span style={{ color: "#94a3b8" }}>Profile Max Depth:</span>
+                  <span style={{ fontWeight: 500 }}>{location.profileMaxDepth} m</span>
+                </div>
+              )}
             </div>
           ) : (
             <div style={{ padding: "12px 0", textAlign: "center", color: "#64748b", fontStyle: "italic", cursor: "default" }}>

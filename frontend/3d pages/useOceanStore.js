@@ -607,8 +607,25 @@ export const useOceanStore = create((set, get) => ({
     });
   },
 
-  // ─── TEMPORAL STATE & DIURNAL CYCLE (Requirement 1 & 2) ──────────────────
+  // ─── TEMPORAL STATE & MODEL PROVIDER CASCADE ─────────────────────────────
   selectedTimestamp: new Date().toISOString(),
+  isHistoricalTimestamp: false,
+  modelProvider: 'auto',
+
+  setModelProvider: (provider = 'auto') => {
+    const clean = String(provider || 'auto').toLowerCase();
+    set({ modelProvider: clean });
+    const { _activeArgoProfile, activeInstrument, targetDepth } = get();
+    if (activeInstrument) {
+      get()._recalculateModelComparison(_activeArgoProfile, activeInstrument, targetDepth ?? 15);
+    }
+  },
+
+  snapArgoCycleToIncois: (targetDate = '2026-07-30') => {
+    const cleanDate = String(targetDate || '2026-07-30').slice(0, 10);
+    set({ modelProvider: 'incois', isHistoricalTimestamp: true });
+    return get().setSelectedTimestamp(`${cleanDate}T00:00:00Z`);
+  },
 
   /**
    * setSelectedTimestamp
@@ -636,6 +653,7 @@ export const useOceanStore = create((set, get) => ({
 
     set((state) => ({
       selectedTimestamp: isoString,
+      isHistoricalTimestamp: isHistorical,
       modelComparison: {
         ...state.modelComparison,
         targetDepth: depth,
@@ -1029,6 +1047,7 @@ export const useOceanStore = create((set, get) => ({
                   dissolvedOxygen: Boolean(aiPred.doxy),
                   chlorophyll: Boolean(aiPred.chla),
                   currentSpeed: Boolean(aiPred.current_speed_m_s),
+                  currentDirection: Boolean(aiPred.current_speed_m_s && vars.current_direction_deg != null),
                 },
               },
             },
@@ -1171,7 +1190,13 @@ export const useOceanStore = create((set, get) => ({
       type: "argo",
       position: [0.0, 0.0, 1.5],
       name: argoProfile.name || `Argo Float #${rawId}`,
-      platform: localMeta?.platform || "APEX Profiling Float",
+      platform: argoProfile.hardware?.platform_label || argoProfile.platformType || localMeta?.platform || "Argo Profiling Float",
+      hardware: argoProfile.hardware || null,
+      dataMode: argoProfile.dataMode || null,
+      dataAgeLabel: argoProfile.dataAgeLabel || null,
+      profileMaxDepth: argoProfile.profileMaxDepth ?? null,
+      driftVelocity: argoProfile.driftVelocity || null,
+      sensors: argoProfile.sensors || argoProfile.hardware?.sensors || null,
       lat: argoProfile.lat,
       lon: argoProfile.lon,
       sea: resolvedSea,
@@ -1197,7 +1222,7 @@ export const useOceanStore = create((set, get) => ({
       source: sourceLabel,
       sourceLabel: argoProfile.source === "live-erddap" ? "LIVE" : "HISTORICAL SNAPSHOT",
       profileId: `${rawId}`,
-      qcStatus: "GOOD (QC 1, 2, 5)",
+      qcStatus: argoProfile.qcBadge || "QC 1–2 Passed",
       rawProfile: argoProfile,
       bgc: argoProfile.bgc,
       hasBgc: Boolean(argoProfile.bgc?.levels && argoProfile.bgc.levels.length > 0),
@@ -1363,13 +1388,27 @@ export const useOceanStore = create((set, get) => ({
     let modelAvailable = false;
     let modelAiPredicted = {};
     let modelAiMethod = null;
+    let modelMatchedTime = null;
+    let modelDatasetMaxTime = null;
+    let modelProviderUsed = null;
+    let modelBadge = null;
+    let modelBgcInModel = false;
+    let modelBgcStatus = 'Not in Physics Model';
+    let canSnapIncois = false;
+    let snapTargetDate = null;
+
+    const activeProvider = get().modelProvider || 'auto';
+    const modelQueryTime = get().isHistoricalTimestamp
+      ? timestamp
+      : (profile?.timestamp || instrument?.timestamp || timestamp);
 
     try {
       const modelResp = await _fetchModelPoint(
         instrument?.lat ?? 11.6,
         instrument?.lon ?? 92.5,
         depthM,
-        timestamp,
+        modelQueryTime,
+        activeProvider,
       );
       if (modelResp && modelResp.available && modelResp.model) {
         modelRaw = modelResp.model;
@@ -1377,6 +1416,8 @@ export const useOceanStore = create((set, get) => ({
         modelAiMethod = modelResp.prediction_method || null;
         if (modelResp.matching_metadata?.model_depth != null) {
           provenance.modelDepth = modelResp.matching_metadata.model_depth;
+        } else if (modelResp.model_depth != null) {
+          provenance.modelDepth = modelResp.model_depth;
         }
         if (modelResp.matching_metadata?.matching_method) {
           provenance.matchingMethod =
@@ -1389,11 +1430,21 @@ export const useOceanStore = create((set, get) => ({
         modelSource = modelResp?.reason || "INCOIS ERDDAP (Model Unavailable)";
         modelAvailable = false;
       }
+      modelMatchedTime = modelResp?.matched_time || modelResp?.model?.temperature_time || null;
+      modelDatasetMaxTime = modelResp?.dataset_max_time || null;
+      modelProviderUsed = modelResp?.provider || null;
+      modelBadge = modelResp?.badge || null;
+      modelBgcInModel = Boolean(modelResp?.bgc_in_model);
+      modelBgcStatus = modelResp?.bgc_status || 'Not in Physics Model';
+      canSnapIncois = Boolean(modelResp?.can_snap_incois);
+      snapTargetDate = modelResp?.snap_target_date || null;
     } catch (_modelErr) {
       modelRaw = null;
       modelSource = "INCOIS ERDDAP (Model Unavailable)";
       modelError = _modelErr.message;
       modelAvailable = false;
+      modelMatchedTime = null;
+      modelDatasetMaxTime = null;
     }
 
     // Drop stale out-of-order responses when user drags depth slider rapidly.
@@ -1489,14 +1540,23 @@ export const useOceanStore = create((set, get) => ({
         error: modelError,
         modelSource: modelAvailable ? modelSource : "INCOIS ERDDAP (Model Unavailable)",
         modelAvailable,
+        modelProvider: modelProviderUsed,
+        modelBadge,
+        modelBgcInModel,
+        modelBgcStatus,
+        canSnapIncois,
+        snapTargetDate,
+        modelMatchedTime,
+        modelDatasetMaxTime,
         obsSource: obsSourceLabel,
         aiMethod: modelAiMethod || state.modelComparison?.aiMethod || null,
         aiPredicted: {
           ...(state.modelComparison?.aiPredicted || {}),
           model: {
-            dissolvedOxygen: Boolean(modelAiPredicted.dissolved_oxygen),
-            chlorophyll: Boolean(modelAiPredicted.chlorophyll),
-            currentSpeed: Boolean(modelAiPredicted.current_speed),
+            dissolvedOxygen: Boolean(modelAvailable && modelAiPredicted.dissolved_oxygen),
+            chlorophyll: Boolean(modelAvailable && modelAiPredicted.chlorophyll),
+            currentSpeed: Boolean(modelAvailable && modelAiPredicted.current_speed),
+            currentDirection: Boolean(modelAvailable && (modelAiPredicted.current_direction || modelAiPredicted.current_speed)),
           },
         },
       },
@@ -1554,9 +1614,10 @@ export const useOceanStore = create((set, get) => ({
  * @returns {Promise<Object>} The FastAPI JSON response
  * @throws {Error} On timeout, network error, or non-200 HTTP response
  */
-async function _fetchModelPoint(lat, lon, depth, time = null) {
+async function _fetchModelPoint(lat, lon, depth, time = null, provider = 'auto') {
   const timeQuery = time ? `&time=${encodeURIComponent(time)}` : '';
-  const url = apiUrl(`/api/model/point?lat=${lat}&lon=${lon}&depth=${depth}${timeQuery}`);
+  const providerQuery = provider ? `&provider=${encodeURIComponent(provider)}` : '';
+  const url = apiUrl(`/api/model/point?lat=${lat}&lon=${lon}&depth=${depth}${timeQuery}${providerQuery}`);
 
   const controller = new AbortController();
   const timeoutHandle = setTimeout(

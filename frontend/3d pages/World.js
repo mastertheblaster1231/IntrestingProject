@@ -572,6 +572,31 @@ sstMesh.renderOrder = 2; // Above Earth daymap (0) & shadows (1), beneath clouds
 sstMesh.raycast = () => {}; // Never block raycasting
 scene.add(sstMesh);
 
+// 7c. Real-Time Sea Surface Salinity (SSS) Layer (interpolated from live Argo psal)
+const salinityCanvas = document.createElement("canvas");
+salinityCanvas.width = 2048;
+salinityCanvas.height = 1024;
+const salinityCtx = salinityCanvas.getContext("2d", { willReadFrequently: true });
+const salinityTexture = new THREE.CanvasTexture(salinityCanvas);
+salinityTexture.colorSpace = THREE.SRGBColorSpace;
+salinityTexture.minFilter = THREE.LinearFilter;
+salinityTexture.magFilter = THREE.LinearFilter;
+
+const salinityGeometry = new THREE.SphereGeometry(GLOBE_RADIUS * 1.0024, 128, 96);
+const salinityMaterial = new THREE.MeshBasicMaterial({
+  map: salinityTexture,
+  transparent: true,
+  opacity: 0.0,
+  depthWrite: false,
+  depthTest: true,
+  blending: THREE.NormalBlending,
+});
+export const salinityMesh = new THREE.Mesh(salinityGeometry, salinityMaterial);
+salinityMesh.visible = false;
+salinityMesh.renderOrder = 2;
+salinityMesh.raycast = () => {};
+scene.add(salinityMesh);
+
 // ─── Indian Ocean Geographic Land Mask Helpers ──────────────────────────────
 function getWestCoastLon(lat) {
   if (lat < 8.08) return 77.55;
@@ -620,19 +645,8 @@ function isIndianOceanWater(lat, lon) {
   return true;
 }
 
-// ─── Thermal Color Ramp (Satellite Ocean Sea Surface Temperature) ───────────
-const SST_COLOR_STOPS = [
-  { t: 26.0, r: 14, g: 116, b: 144 }, // Deep Ocean Teal
-  { t: 27.0, r: 6, g: 182, b: 212 }, // Cool Cyan
-  { t: 27.7, r: 34, g: 197, b: 94 }, // Sea Green
-  { t: 28.4, r: 234, g: 179, b: 8 }, // Golden Amber
-  { t: 29.1, r: 249, g: 115, b: 22 }, // Flame Orange
-  { t: 29.7, r: 225, g: 29, b: 72 }, // Rich Crimson
-  { t: 30.8, r: 115, g: 20, b: 48 }, // Deep Burgundy / Thermal Maroon
-];
-
-function tempToSstColor(t) {
-  const stops = SST_COLOR_STOPS;
+function interpolateColorStops(tNorm, stops) {
+  const t = Math.max(0, Math.min(1, tNorm));
   if (t <= stops[0].t) return [stops[0].r, stops[0].g, stops[0].b];
   if (t >= stops[stops.length - 1].t) {
     const last = stops[stops.length - 1];
@@ -647,22 +661,93 @@ function tempToSstColor(t) {
       return [r, g, b];
     }
   }
-  return [115, 20, 48];
+  const last = stops[stops.length - 1];
+  return [last.r, last.g, last.b];
+}
+
+// ─── Thermal Color Ramp (Satellite Ocean Sea Surface Temperature) ───────────
+const SST_COLOR_STOPS = [
+  { t: 26.0, r: 14, g: 116, b: 144 }, // Deep Ocean Teal
+  { t: 27.0, r: 6, g: 182, b: 212 }, // Cool Cyan
+  { t: 27.7, r: 34, g: 197, b: 94 }, // Sea Green
+  { t: 28.4, r: 234, g: 179, b: 8 }, // Golden Amber
+  { t: 29.1, r: 249, g: 115, b: 22 }, // Flame Orange
+  { t: 29.7, r: 225, g: 29, b: 72 }, // Rich Crimson
+  { t: 30.8, r: 115, g: 20, b: 48 }, // Deep Burgundy / Thermal Maroon
+];
+
+function tempToSstColor(temp) {
+  if (temp <= SST_COLOR_STOPS[0].t) {
+    return [SST_COLOR_STOPS[0].r, SST_COLOR_STOPS[0].g, SST_COLOR_STOPS[0].b];
+  }
+  const last = SST_COLOR_STOPS[SST_COLOR_STOPS.length - 1];
+  if (temp >= last.t) return [last.r, last.g, last.b];
+  for (let i = 0; i < SST_COLOR_STOPS.length - 1; i++) {
+    if (temp >= SST_COLOR_STOPS[i].t && temp <= SST_COLOR_STOPS[i + 1].t) {
+      const f = (temp - SST_COLOR_STOPS[i].t) / (SST_COLOR_STOPS[i + 1].t - SST_COLOR_STOPS[i].t);
+      return [
+        Math.round(SST_COLOR_STOPS[i].r + f * (SST_COLOR_STOPS[i + 1].r - SST_COLOR_STOPS[i].r)),
+        Math.round(SST_COLOR_STOPS[i].g + f * (SST_COLOR_STOPS[i + 1].g - SST_COLOR_STOPS[i].g)),
+        Math.round(SST_COLOR_STOPS[i].b + f * (SST_COLOR_STOPS[i + 1].b - SST_COLOR_STOPS[i].b)),
+      ];
+    }
+  }
+  return [last.r, last.g, last.b];
+}
+
+// ─── Dynamic Haline Color Ramp (Bay of Bengal Violet -> Arabian Sea Cream) ─
+const SALINITY_COLOR_STOPS = [
+  { t: 0.0, r: 43, g: 25, b: 118 }, // Indigo-Blue (low salinity / river runoff)
+  { t: 0.18, r: 82, g: 42, b: 168 }, // Royal Violet
+  { t: 0.36, r: 148, g: 56, b: 184 }, // Vivid Purple-Orchid
+  { t: 0.54, r: 194, g: 96, b: 166 }, // Magenta-Rose
+  { t: 0.72, r: 212, g: 160, b: 146 }, // Muted Rose-Sand
+  { t: 0.88, r: 230, g: 212, b: 142 }, // Pale Warm Gold
+  { t: 1.0, r: 248, g: 240, b: 142 }, // Luminous Cream Yellow (high salinity)
+];
+
+let salinityDomain = { min: 30, max: 38, obsMin: 30, obsMax: 38, count: 0 };
+
+function getValidSalinityValue(f) {
+  const raw = f?.surfaceSalinity ?? f?.salinityPSU ?? f?.psal;
+  if (raw === null || raw === undefined) return null;
+  const v = Number(raw);
+  return Number.isFinite(v) && v > 20 && v < 43 ? v : null;
+}
+
+export function computeDynamicSalinityDomain(floats) {
+  const vals = (floats || []).map(getValidSalinityValue).filter((v) => v !== null);
+  if (vals.length === 0) return salinityDomain;
+  const obsMin = Math.min(...vals);
+  const obsMax = Math.max(...vals);
+  const min = Math.max(24, Math.floor(obsMin - 0.5));
+  const max = Math.min(42, Math.max(min + 2, Math.ceil(obsMax + 0.5)));
+  salinityDomain = { min, max, obsMin, obsMax, count: vals.length };
+  return salinityDomain;
+}
+
+function salinityToRgb(sal) {
+  const span = Math.max(0.5, salinityDomain.max - salinityDomain.min);
+  const norm = (sal - salinityDomain.min) / span;
+  return interpolateColorStops(norm, SALINITY_COLOR_STOPS);
+}
+
+function rgbToHexInt([r, g, b]) {
+  return (r << 16) | (g << 8) | b;
 }
 
 /**
- * Generate high-resolution continuous thermal sea surface temperature field
- * interpolated from live Argo float observations across the North Indian Ocean basin.
+ * Shared IDW basin-wide ocean surface heatmap renderer clipped to real water pixels.
  */
-export function updateSstHeatmap(floats) {
-  if (!floats || floats.length === 0) return;
-  const validFloats = floats.filter(
-    (f) => f.surfaceTemp !== undefined && !isNaN(f.surfaceTemp),
-  );
-  if (validFloats.length === 0) return;
+function renderOceanScalarField({ floats, canvas, ctx, texture, getValue, valueToRgb }) {
+  if (!floats || floats.length === 0) return 0;
+  const points = floats
+    .map((f) => ({ lat: f.lat, lon: f.lon, val: getValue(f) }))
+    .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon) && Number.isFinite(p.val));
+  if (points.length === 0) return 0;
 
-  const W = sstCanvas.width;
-  const H = sstCanvas.height;
+  const W = canvas.width;
+  const H = canvas.height;
   const xMin = Math.floor(((54.0 + 180.0) / 360.0) * W);
   const xMax = Math.ceil(((99.0 + 180.0) / 360.0) * W);
   const yMin = Math.floor(((90.0 - 25.5) / 180.0) * H);
@@ -670,7 +755,7 @@ export function updateSstHeatmap(floats) {
   const patchW = xMax - xMin;
   const patchH = yMax - yMin;
 
-  const imgData = sstCtx.createImageData(patchW, patchH);
+  const imgData = ctx.createImageData(patchW, patchH);
   const data = imgData.data;
 
   for (let y = yMin; y < yMax; y++) {
@@ -684,21 +769,17 @@ export function updateSstHeatmap(floats) {
         continue;
       }
 
-      // Inverse Distance Weighting (IDW) interpolation from real-time floats
       let sumW = 0.0;
-      let sumT = 0.0;
-      for (let k = 0; k < validFloats.length; k++) {
-        const f = validFloats[k];
-        const d2 =
-          (lat - f.lat) * (lat - f.lat) + (lon - f.lon) * (lon - f.lon);
+      let sumVal = 0.0;
+      for (let k = 0; k < points.length; k++) {
+        const pt = points[k];
+        const d2 = (lat - pt.lat) * (lat - pt.lat) + (lon - pt.lon) * (lon - pt.lon);
         const w = 1.0 / (d2 + 0.42);
         sumW += w;
-        sumT += w * f.surfaceTemp;
+        sumVal += w * pt.val;
       }
-      const t = sumT / sumW;
-      const [r, g, b] = tempToSstColor(t);
+      const [r, g, b] = valueToRgb(sumVal / sumW);
 
-      // Smooth alpha feathering near outer domain boundaries
       const fNorth = Math.min(1.0, Math.max(0.0, (25.5 - lat) / 1.2));
       const fSouth = Math.min(1.0, Math.max(0.0, (lat - 0.0) / 1.2));
       const fWest = Math.min(1.0, Math.max(0.0, (lon - 54.0) / 1.5));
@@ -712,14 +793,90 @@ export function updateSstHeatmap(floats) {
     }
   }
 
-  sstCtx.clearRect(0, 0, W, H);
-  sstCtx.putImageData(imgData, xMin, yMin);
-  sstTexture.needsUpdate = true;
-  console.info(
-    `[SST Heatmap] ✓ Real-time sea surface temperature field generated from ${validFloats.length} live Argo floats.`,
-  );
+  ctx.clearRect(0, 0, W, H);
+  ctx.putImageData(imgData, xMin, yMin);
+  texture.needsUpdate = true;
+  return points.length;
+}
+
+export function updateSstHeatmap(floats) {
+  const count = renderOceanScalarField({
+    floats,
+    canvas: sstCanvas,
+    ctx: sstCtx,
+    texture: sstTexture,
+    getValue: (f) => (f?.surfaceTemp != null && Number.isFinite(Number(f.surfaceTemp)) ? Number(f.surfaceTemp) : null),
+    valueToRgb: tempToSstColor,
+  });
+  if (count > 0) {
+    console.info(`[SST Heatmap] ✓ Real-time SST field generated from ${count} live Argo floats.`);
+  }
 }
 window.updateSstHeatmap = updateSstHeatmap;
+
+export function syncSalinityLegendUi(selectedSalinity = null) {
+  const labelsEl = document.getElementById("salinityLegendLabels");
+  const liveTagEl = document.getElementById("salinityLiveTag");
+  const rangeEl = document.getElementById("salinityRangeText");
+  const barEl = document.getElementById("salinityGradientBar");
+  const markerEl = document.getElementById("salinityActiveMarker");
+
+  const { min, max, obsMin, obsMax, count } = salinityDomain;
+  if (barEl) {
+    const cssStops = SALINITY_COLOR_STOPS.map(
+      (s) => `rgb(${s.r}, ${s.g}, ${s.b}) ${Math.round(s.t * 100)}%`
+    ).join(", ");
+    barEl.style.background = `linear-gradient(to right, ${cssStops})`;
+  }
+  if (labelsEl) {
+    const span = max - min;
+    const step = span <= 10 ? 1 : Math.ceil(span / 8);
+    const ticks = [];
+    for (let v = min; v <= max; v += step) {
+      ticks.push(`<span>${Number.isInteger(v) ? v : v.toFixed(1)}</span>`);
+    }
+    if (ticks[ticks.length - 1] !== `<span>${max}</span>` && span % step !== 0) {
+      ticks.push(`<span>${max}</span>`);
+    }
+    labelsEl.innerHTML = ticks.join("");
+  }
+  if (liveTagEl) {
+    liveTagEl.textContent = count > 0 ? `${count} LIVE FLOATS` : "LIVE ARGO";
+  }
+  if (rangeEl) {
+    rangeEl.textContent = count > 0 ? `Real ${obsMin.toFixed(2)}–${obsMax.toFixed(2)}` : "—";
+  }
+  if (markerEl) {
+    const v = selectedSalinity != null ? Number(selectedSalinity) : null;
+    if (v != null && Number.isFinite(v) && max > min) {
+      const pct = Math.max(0, Math.min(100, ((v - min) / (max - min)) * 100));
+      markerEl.style.left = `${pct}%`;
+      markerEl.style.display = "block";
+      markerEl.title = `Selected Float Surface Salinity: ${v.toFixed(2)} PSU`;
+    } else {
+      markerEl.style.display = "none";
+    }
+  }
+}
+
+export function updateSalinityHeatmap(floats) {
+  computeDynamicSalinityDomain(floats);
+  const count = renderOceanScalarField({
+    floats,
+    canvas: salinityCanvas,
+    ctx: salinityCtx,
+    texture: salinityTexture,
+    getValue: getValidSalinityValue,
+    valueToRgb: salinityToRgb,
+  });
+  syncSalinityLegendUi(getValidSalinityValue(argoPoints.find((p) => p.id === selectedStationId)));
+  if (count > 0) {
+    console.info(
+      `[Salinity Heatmap] ✓ Real-time salinity field generated from ${count} live Argo floats (${salinityDomain.obsMin.toFixed(2)}–${salinityDomain.obsMax.toFixed(2)} PSU).`
+    );
+  }
+}
+window.updateSalinityHeatmap = updateSalinityHeatmap;
 
 // 8. Argo Float Points — loaded dynamically from ERDDAP (or fallback)
 // Mutable array: populated by loadLiveArgoFleet() at startup
@@ -1042,6 +1199,7 @@ const stemLines = [];
 let selectedStationId = null;
 let currentLoadedData = null;
 let temperatureColorMode = false; // Toggle state for temperature-based beacon colors
+let salinityColorMode = false; // Toggle state for real salinity-based ocean heatmap & beacons
 
 /**
  * Initialize 3D markers on the globe for the given array of float points.
@@ -1073,9 +1231,12 @@ function initArgoMarkers(points) {
       GLOBE_RADIUS + 0.075,
     );
 
-    // Determine beacon color: temperature-based or default
+    // Determine beacon color: salinity, temperature, or default
     let defaultColor = point.beaconColor || 0x00f0ff;
-    if (temperatureColorMode && point.surfaceTemp !== undefined) {
+    if (salinityColorMode) {
+      const s = getValidSalinityValue(point);
+      defaultColor = s !== null ? rgbToHexInt(salinityToRgb(s)) : 0x64748b;
+    } else if (temperatureColorMode && point.surfaceTemp !== undefined) {
       defaultColor = point.surfaceTemp > 28 ? 0xff4d4d : 0x00f0ff;
     }
 
@@ -1132,34 +1293,42 @@ function initArgoMarkers(points) {
  * @param {number} [count] - Override targetCount (optional)
  */
 async function loadLiveArgoFleet(count) {
-  const targetCount = count || ARGO_FLEET_CONFIG.targetCount;
-  console.info(`[ArgoFleet] Loading ${targetCount} live Argo floats...`);
+  const targetCount = count !== undefined ? count : ARGO_FLEET_CONFIG.targetCount;
+  console.info(`[ArgoFleet] Loading ${Number.isFinite(targetCount) ? targetCount : 'all'} live Argo floats...`);
 
   try {
     const points = await getRealArgoPoints(targetCount);
-    argoPoints = points;
-    initArgoMarkers(argoPoints);
-
-    // Build sidebar station cards dynamically
-    buildSidebarCards(argoPoints);
-
-    // Generate real-time Sea Surface Temperature (SST) thermal field across the basin
     const allFloats =
       typeof window !== "undefined" &&
       window.argoAllBasinFloats &&
       window.argoAllBasinFloats.length > 0
         ? window.argoAllBasinFloats
-        : argoPoints;
+        : points;
+
+    argoPoints = allFloats;
+    const initialVisible = Number.isFinite(targetCount) ? allFloats.slice(0, targetCount) : allFloats;
+    initArgoMarkers(initialVisible);
+
+    // Build sidebar station cards dynamically
+    buildSidebarCards(initialVisible);
+
+    // Sync HUD max available & required count controls
+    if (typeof window.syncArgoCountControls === "function") {
+      window.syncArgoCountControls(initialVisible.length, allFloats.length);
+    }
+
+    // Generate real-time Sea Surface Temperature (SST) & Salinity fields across the basin
     updateSstHeatmap(allFloats);
+    updateSalinityHeatmap(allFloats);
 
     // Pre-select the first float silently — the sidebar only appears
     // when the user single-clicks an Argo on the globe.
-    if (argoPoints.length > 0) {
-      selectStation(argoPoints[0].id, { showPanel: false });
+    if (initialVisible.length > 0) {
+      selectStation(initialVisible[0].id, { showPanel: false });
     }
 
     console.info(
-      `[ArgoFleet] ✓ ${argoPoints.length} Argo floats rendered on globe`,
+      `[ArgoFleet] ✓ ${initialVisible.length}/${allFloats.length} Argo floats rendered on globe`,
     );
   } catch (err) {
     console.error("[ArgoFleet] Failed to load fleet:", err);
@@ -1199,36 +1368,43 @@ function buildSidebarCards(points) {
  * Apply or remove temperature-based beacon coloring and ocean SST thermal field.
  * Called by the Temperature toggle checkbox in the UI.
  */
-function applyTemperatureColors(enabled) {
-  temperatureColorMode = enabled;
-
-  // 1. Recolor beacon meshes
+function recolorArgoBeacons() {
   beaconMeshes.forEach((b) => {
     const pt = b.userData.point;
     if (!pt) return;
 
     let newColor;
-    if (enabled && pt.surfaceTemp !== undefined) {
-      // Temperature-based: warm red (>28°C) vs cool cyan (≤28°C)
+    if (salinityColorMode) {
+      const s = getValidSalinityValue(pt);
+      newColor = s !== null ? rgbToHexInt(salinityToRgb(s)) : 0x64748b;
+    } else if (temperatureColorMode && pt.surfaceTemp !== undefined) {
       newColor = pt.surfaceTemp > 28 ? 0xff4d4d : 0x00f0ff;
     } else {
-      // Default uniform cyan
       newColor = pt.beaconColor || 0x00f0ff;
     }
 
     b.userData.defaultColor = newColor;
-    // Only recolor if not currently selected (selected = green)
     if (b.userData.id !== selectedStationId) {
       b.material.color.setHex(newColor);
     }
   });
 
-  // 2. Recolor stem lines
   stemLines.forEach((stem, idx) => {
     if (beaconMeshes[idx]) {
       stem.material.color.setHex(beaconMeshes[idx].userData.defaultColor);
     }
   });
+}
+
+function applyTemperatureColors(enabled, _skipSalinityReset = false) {
+  temperatureColorMode = enabled;
+
+  if (enabled && salinityColorMode) {
+    document.getElementById("salinityToggle")?.classList.remove("active");
+    applySalinityLayer(false, true);
+  }
+
+  recolorArgoBeacons();
 
   // 3. Animate Real-Time Sea Surface Temperature (SST) Thermal Heatmap Layer on Globe
   if (sstMaterial) {
@@ -1329,30 +1505,165 @@ function getPointIdText(pt) {
  * Both queries are applied together when both are present. An empty
  * result set is legal — it means no float matched the search.
  */
-window.filterArgoPoints = function (query, showAll, idQuery = "") {
+/**
+ * Fleet filter used by the search bar and No. of Argo devices required control.
+ *   query          — region/ocean name typed in "Search Region..."
+ *   showAll        — "Show all Available Argo Points in Ocean" checkbox
+ *   idQuery        — Argo WMO ID typed in "Search Argo ID..."
+ *   requestedCount — Optional max count requested when user sets No. of Argo devices
+ */
+window.filterArgoPoints = function (query, showAll, idQuery = "", requestedCount = null) {
+  const pool =
+    typeof window !== "undefined" &&
+    window.argoAllBasinFloats &&
+    window.argoAllBasinFloats.length > 0
+      ? window.argoAllBasinFloats
+      : argoPoints;
+
   let filtered = [];
   if (showAll) {
-    filtered = argoPoints;
+    filtered = pool;
   } else {
     const q = String(query || "").toLowerCase().trim();
     const idQ = String(idQuery || "").toLowerCase().trim();
-    filtered = argoPoints.filter((pt) => {
-      const region = getPointRegionLabel(pt).toLowerCase();
-      const idText = getPointIdText(pt);
-      if (q && idQ) return region.includes(q) && idText.includes(idQ);
-      if (q) return region.includes(q);
-      if (idQ) return idText.includes(idQ);
-      return false; // no query at all → show nothing
-    });
+    const reqNum = requestedCount != null && Number.isFinite(Number(requestedCount))
+      ? Math.max(0, Math.floor(Number(requestedCount)))
+      : null;
+
+    if (q || idQ) {
+      filtered = pool.filter((pt) => {
+        const region = getPointRegionLabel(pt).toLowerCase();
+        const idText = getPointIdText(pt);
+        if (q && idQ) return region.includes(q) && idText.includes(idQ);
+        if (q) return region.includes(q);
+        return idText.includes(idQ);
+      });
+      if (reqNum !== null) {
+        filtered = filtered.slice(0, reqNum);
+      }
+    } else if (reqNum !== null) {
+      filtered = pool.slice(0, reqNum);
+    } else {
+      filtered = []; // Manually unchecked with no query and no count → hide all
+    }
   }
+
   initArgoMarkers(filtered);
   buildSidebarCards(filtered);
+  if (typeof window.syncArgoCountControls === "function") {
+    window.syncArgoCountControls(filtered.length, pool.length);
+  }
 };
 
-window.applySalinityLayer = function (enabled) {
-  console.info(`[Globe] Salinity layer visibility: ${enabled}`);
-  // Add 3D layer visibility logic here if implemented
-};
+let _salinityDragInitialized = false;
+function initMovableSalinityLegend() {
+  if (_salinityDragInitialized || typeof window === "undefined") return;
+  const panel = document.getElementById("salinityLegendPanel");
+  const handle = document.getElementById("salinityLegendDragHandle");
+  if (!panel || !handle) return;
+  _salinityDragInitialized = true;
+
+  let dragging = false;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  handle.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    dragging = true;
+    panel.classList.add("dragging");
+    const rect = panel.getBoundingClientRect();
+    offsetX = e.clientX - rect.left;
+    offsetY = e.clientY - rect.top;
+    // Switch from CSS bottom/right anchoring to explicit top/left pixel coordinates while moving
+    panel.style.left = `${rect.left}px`;
+    panel.style.top = `${rect.top}px`;
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+    if (handle.setPointerCapture) {
+      try {
+        handle.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const rect = panel.getBoundingClientRect();
+    const maxLeft = Math.max(0, window.innerWidth - rect.width - 8);
+    const maxTop = Math.max(0, window.innerHeight - rect.height - 8);
+    const nextLeft = Math.max(8, Math.min(maxLeft, e.clientX - offsetX));
+    const nextTop = Math.max(8, Math.min(maxTop, e.clientY - offsetY));
+    panel.style.left = `${nextLeft}px`;
+    panel.style.top = `${nextTop}px`;
+  });
+
+  const stopDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    panel.classList.remove("dragging");
+  };
+  window.addEventListener("pointerup", stopDrag);
+  window.addEventListener("pointercancel", stopDrag);
+
+  panel.addEventListener("dblclick", () => {
+    panel.style.left = "";
+    panel.style.top = "";
+    panel.style.right = "";
+    panel.style.bottom = "";
+  });
+}
+
+function applySalinityLayer(enabled, _skipTempReset = false) {
+  salinityColorMode = Boolean(enabled);
+
+  if (enabled && temperatureColorMode && !_skipTempReset) {
+    document.getElementById("tempToggle")?.classList.remove("active");
+    applyTemperatureColors(false, true);
+  }
+
+  if (enabled && salinityDomain.count === 0) {
+    const basin =
+      typeof window !== "undefined" &&
+      window.argoAllBasinFloats &&
+      window.argoAllBasinFloats.length > 0
+        ? window.argoAllBasinFloats
+        : argoPoints;
+    updateSalinityHeatmap(basin);
+  }
+
+  recolorArgoBeacons();
+
+  if (salinityMaterial) {
+    if (enabled) {
+      salinityMesh.visible = true;
+      gsap.killTweensOf(salinityMaterial);
+      gsap.to(salinityMaterial, {
+        opacity: 0.86,
+        duration: 0.75,
+        ease: "power2.out",
+      });
+    } else {
+      gsap.killTweensOf(salinityMaterial);
+      gsap.to(salinityMaterial, {
+        opacity: 0.0,
+        duration: 0.55,
+        ease: "power2.in",
+        onComplete: () => {
+          if (!salinityColorMode) salinityMesh.visible = false;
+        },
+      });
+    }
+  }
+
+  initMovableSalinityLegend();
+  syncSalinityLegendUi(getValidSalinityValue(argoPoints.find((p) => p.id === selectedStationId)));
+
+  const legend = document.getElementById("salinityLegendPanel");
+  if (legend) {
+    legend.classList.toggle("visible", Boolean(enabled));
+  }
+}
+window.applySalinityLayer = applySalinityLayer;
 
 // ============================================================================
 // 🌊 OCEAN VECTOR FIELD — Realistic Animated "Perpetual Ocean" Visualization
@@ -2446,19 +2757,26 @@ export async function selectStation(id, opts = {}) {
     // Convert backend profile to the shape updateArgoFloatUI expects
     const levels = bData.physics?.levels || [];
     const shallowest = levels[0] || {};
-    const maxDepth = levels.length > 0 ? levels[levels.length - 1].depth : 2000;
-    
     const lat = bData.lat ?? bData.latitude ?? point.lat ?? 0;
     const lon = bData.lon ?? bData.longitude ?? point.lon ?? 0;
 
+    const profileMaxDepth = bData.profile_max_depth ?? (levels.length > 0 ? levels[levels.length - 1].depth : null);
+
     floatData = {
       floatId: bData.platform_number || cleanId,
+      platformType: bData.hardware?.platform_label || bData.platform_type || "Argo Profiling Float",
+      hardware: bData.hardware || null,
+      dataMode: bData.data_mode || null,
+      dataAgeLabel: bData.data_age_label || null,
+      driftVelocity: bData.drift_velocity || null,
+      qcBadge: bData.qc_badge || "QC 1–2 Passed",
       status: point?.status || "active",
       locationPrimary: point?.sea || point?.basin || (lon > 78 ? "Bay of Bengal" : "Arabian Sea"),
       locationFormatted: `${Math.abs(lat).toFixed(2)}°${lat >= 0 ? "N" : "S"}, ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? "E" : "W"}`,
-      lastObservation: bData.time || point?.time || "—",
-      maxDepthMeters: maxDepth,
-      measurements: "Temperature, Salinity",
+      lastObservation: bData.data_age_label || bData.time || point?.time || "—",
+      maxDepthMeters: profileMaxDepth,
+      profileMaxDepth,
+      measurements: Array.isArray(bData.sensors) && bData.sensors.length ? bData.sensors.join(", ") : "Temperature, Salinity",
       scientificData: {
         surfaceTempC: shallowest.temp ?? point?.surfaceTemp ?? null,
         surfaceSalinityPSU: shallowest.salinity ?? point?.surfaceSalinity ?? null,
@@ -2496,6 +2814,27 @@ export async function selectStation(id, opts = {}) {
       source: floatData.source,
     });
 
+    // Update float salinity cleanly from live ERDDAP profile and refresh dynamic heatmap if changed
+    const freshSal = getValidSalinityValue({ surfaceSalinity: floatData.scientificData.surfaceSalinityPSU });
+    if (freshSal !== null) {
+      const prevSal = getValidSalinityValue(point);
+      point.surfaceSalinity = freshSal;
+      const basinMatch = window.argoAllBasinFloats?.find?.((f) => String(f.id) === String(point.id));
+      if (basinMatch) basinMatch.surfaceSalinity = freshSal;
+      if (salinityColorMode) {
+        if (prevSal === null || Math.abs(freshSal - prevSal) >= 0.05) {
+          const basin =
+            window.argoAllBasinFloats && window.argoAllBasinFloats.length > 0
+              ? window.argoAllBasinFloats
+              : argoPoints;
+          updateSalinityHeatmap(basin);
+          recolorArgoBeacons();
+        } else {
+          syncSalinityLegendUi(freshSal);
+        }
+      }
+    }
+
     updateArgoFloatUI(floatData, showPanel);
   } catch (err) {
     console.warn(`[ArgoPanel] live fetch failed for ${targetId}, keeping marker metadata:`, err?.message);
@@ -2515,11 +2854,13 @@ export async function selectStation(id, opts = {}) {
         : (floatData.platformType || "").toLowerCase().includes("ctd")
           ? "ctd"
           : "argo",
-      platform: floatData.platformType || "APEX Profiling Float",
+      platform: floatData.hardware?.platform_label || floatData.platformType || "Argo Profiling Float",
+      hardware: floatData.hardware || null,
       lat: floatData.coordinates?.lat || point.lat,
       lon: floatData.coordinates?.lon || point.lon,
-      depth: floatData.maxDepthMeters || 2000,
-      depthMeters: floatData.maxDepthMeters || 2000,
+      depth: 0,
+      profileMaxDepth: floatData.profileMaxDepth || floatData.maxDepthMeters || null,
+      depthMeters: 0,
       status: (floatData.status || "active").toLowerCase(),
       telemetry: {
         temperatureC: floatData.scientificData?.surfaceTempC,
@@ -2549,7 +2890,8 @@ export async function selectStation(id, opts = {}) {
       region: floatData.locationSecondary || "Central Basin",
       lat: floatData.coordinates?.lat || point.lat,
       lon: floatData.coordinates?.lon || point.lon,
-      depth: floatData.maxDepthMeters || 2000,
+      depth: 0,
+      profileMaxDepth: floatData.profileMaxDepth || floatData.maxDepthMeters || null,
       status: (floatData.status || "active").toLowerCase(),
       timestamp: new Date().toISOString()
     };
@@ -2648,6 +2990,13 @@ export function startOrbitalDiveTransition(target) {
       }
       if (sstMaterial && sstMesh.visible) {
         gsap.to(sstMaterial, {
+          opacity: 0.0,
+          duration: 0.65,
+          ease: "power2.out",
+        });
+      }
+      if (salinityMaterial && salinityMesh.visible) {
+        gsap.to(salinityMaterial, {
           opacity: 0.0,
           duration: 0.65,
           ease: "power2.out",
@@ -2802,7 +3151,7 @@ function onPointerClick(event) {
   if (
     event.target.closest &&
     event.target.closest(
-      ".hud-sidebar, .hud-header, .sidebar-toggle-btn, .top-ocean-btn, .argo-float-panel, .globe-nav-controls, .orbital-dive-hud-btn, .top-right-bar, .temp-toggle-container, .argo-live-pill, .sst-legend-panel, .modal-overlay",
+      ".hud-sidebar, .hud-header, .sidebar-toggle-btn, .top-ocean-btn, .argo-float-panel, .globe-nav-controls, .orbital-dive-hud-btn, .top-right-bar, .temp-toggle-container, .argo-live-pill, .sst-legend-panel, .salinity-legend-panel, .modal-overlay",
     )
   ) {
     return;

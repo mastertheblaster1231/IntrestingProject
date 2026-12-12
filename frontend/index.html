@@ -108,7 +108,7 @@
       /* Sidebar Toggle Floating Button */
       .sidebar-toggle-btn {
         position: absolute;
-        top: 200px;
+        top: 280px;
         left: 24px;
         z-index: 20;
         background: rgba(6, 20, 44, 0.85);
@@ -146,7 +146,7 @@
       /* Glassmorphic Sidebar */
       .hud-sidebar {
         position: absolute;
-        top: 204px;
+        top: 324px;
         left: 24px;
         bottom: 24px;
         width: 320px;
@@ -496,6 +496,119 @@
         justify-content: space-between;
         font-family: 'Space Mono', monospace;
         font-size: 0.60rem;
+        color: #94a3b8;
+      }
+
+      /* ======================================================================
+         🧂 SALINITY MOVABLE DYNAMIC COLOR SCALE LEGEND (Bottom Right)
+         ====================================================================== */
+      .salinity-legend-panel {
+        position: fixed;
+        bottom: 24px;
+        right: 24px;
+        z-index: 30;
+        background: rgba(9, 14, 28, 0.94);
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        border: 1px solid rgba(192, 132, 252, 0.45);
+        border-radius: 12px;
+        padding: 10px 14px 8px;
+        width: 280px;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65), 0 0 16px rgba(147, 51, 234, 0.2);
+        opacity: 0;
+        transform: translateY(12px);
+        pointer-events: none;
+        transition: opacity 0.3s ease, transform 0.3s ease;
+        user-select: none;
+        touch-action: none;
+      }
+      .salinity-legend-panel.visible {
+        opacity: 1;
+        transform: translateY(0);
+        pointer-events: auto;
+      }
+      .salinity-legend-panel.dragging {
+        transition: none;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.78), 0 0 22px rgba(216, 180, 254, 0.35);
+      }
+      .salinity-legend-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 0.72rem;
+        font-weight: 700;
+        color: #f1f5f9;
+        margin-bottom: 7px;
+        cursor: grab;
+      }
+      .salinity-legend-panel.dragging .salinity-legend-header {
+        cursor: grabbing;
+      }
+      .salinity-drag-title {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .salinity-drag-grip {
+        color: #94a3b8;
+        font-size: 0.78rem;
+        letter-spacing: -1px;
+      }
+      .salinity-live-tag {
+        font-family: 'Space Mono', monospace;
+        font-size: 0.56rem;
+        color: #e9d5ff;
+        background: rgba(147, 51, 234, 0.28);
+        padding: 2px 6px;
+        border-radius: 6px;
+        border: 1px solid rgba(192, 132, 252, 0.45);
+        white-space: nowrap;
+      }
+      .salinity-bar-wrap {
+        position: relative;
+        margin-bottom: 5px;
+      }
+      .salinity-gradient-bar {
+        height: 12px;
+        border-radius: 5px;
+        background: linear-gradient(to right,
+          #2b1976 0%,
+          #522aa8 18%,
+          #9438b8 36%,
+          #c260a6 54%,
+          #d4a092 72%,
+          #e6d48e 88%,
+          #f8f08e 100%
+        );
+        box-shadow: inset 0 1px 2px rgba(0,0,0,0.45);
+      }
+      .salinity-active-marker {
+        position: absolute;
+        top: -2px;
+        width: 3px;
+        height: 16px;
+        border-radius: 2px;
+        background: #ffffff;
+        box-shadow: 0 0 6px #ffffff, 0 0 2px #000000;
+        transform: translateX(-50%);
+        pointer-events: none;
+        display: none;
+      }
+      .salinity-legend-labels {
+        display: flex;
+        justify-content: space-between;
+        font-family: 'Space Mono', monospace;
+        font-size: 0.62rem;
+        font-weight: 700;
+        color: #e2e8f0;
+      }
+      .salinity-legend-footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 4px;
+        font-size: 0.56rem;
         color: #94a3b8;
       }
 
@@ -1422,13 +1535,81 @@
         align-items: center;
         gap: 6px;
         color: #cbd5e1;
-        font-size: 0.85rem;
+        font-size: 0.78rem;
         cursor: pointer;
         user-select: none;
+        line-height: 1.25;
       }
       .all-points-checkbox input[type="checkbox"] {
         accent-color: #00f0ff;
         cursor: pointer;
+        flex-shrink: 0;
+      }
+      .argo-fleet-count-box {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding-top: 6px;
+        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        font-size: 0.74rem;
+        color: #94a3b8;
+      }
+      .argo-avail-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .argo-avail-pill {
+        font-family: 'Space Mono', monospace;
+        font-size: 0.72rem;
+        font-weight: 700;
+        color: #4ade80;
+        background: rgba(74, 222, 128, 0.12);
+        border: 1px solid rgba(74, 222, 128, 0.35);
+        padding: 1px 7px;
+        border-radius: 8px;
+      }
+      .argo-req-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .argo-req-controls {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .argo-count-input {
+        width: 58px;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(0, 229, 255, 0.38);
+        border-radius: 6px;
+        color: #00f0ff;
+        font-family: 'Space Mono', monospace;
+        font-size: 0.76rem;
+        font-weight: 700;
+        padding: 2px 6px;
+        text-align: right;
+        outline: none;
+      }
+      .argo-count-input:focus {
+        border-color: #00f0ff;
+        box-shadow: 0 0 8px rgba(0, 229, 255, 0.25);
+      }
+      .argo-max-btn {
+        background: rgba(0, 229, 255, 0.16);
+        border: 1px solid rgba(0, 229, 255, 0.4);
+        color: #00f0ff;
+        border-radius: 6px;
+        padding: 2px 7px;
+        font-size: 0.66rem;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .argo-max-btn:hover {
+        background: rgba(0, 229, 255, 0.28);
       }
 
       /* ======================================================================
@@ -1550,8 +1731,24 @@
         <svg viewBox="0 0 24 24"><path d="M3 3h6v2H5v4H3V3zm18 0v6h-2V5h-4V3h6zM3 21v-6h2v4h4v2H3zm18 0h-6v-2h4v-4h2v6zM8 12a1 1 0 1 1 2 0 1 1 0 0 1-2 0zm6 0a1 1 0 1 1 2 0 1 1 0 0 1-2 0z"/></svg>
         <input type="text" id="argoIdSearchInput" placeholder="Search Argo ID..." oninput="handleArgoIdSearch(this.value)">
       </div>
-      <label class="all-points-checkbox">
-        <input type="checkbox" id="allPointsCheckbox" checked onchange="handleAllPointsToggle(this.checked)"> All points
+
+      <div class="argo-fleet-count-box">
+        <div class="argo-avail-row" title="Total active Argo floats currently reporting in the Indian Ocean basin">
+          <span>Max Available (Indian Ocean):</span>
+          <span class="argo-avail-pill"><span id="showingArgoCount">—</span> / <span id="maxAvailableArgoCount">—</span></span>
+        </div>
+        <div class="argo-req-row">
+          <label for="argoRequiredCountInput">Argo Devices Required:</label>
+          <div class="argo-req-controls">
+            <input type="number" id="argoRequiredCountInput" class="argo-count-input" min="1" placeholder="All" oninput="handleRequiredCountChange(this.value)" title="Number of Argo devices to display (up to Max Available)">
+            <button type="button" class="argo-max-btn" onclick="setMaxRequiredArgo()" title="Set to maximum available floats">Max</button>
+          </div>
+        </div>
+      </div>
+
+      <label class="all-points-checkbox" title="Show all active Indian Ocean Argo floats currently reporting">
+        <input type="checkbox" id="allPointsCheckbox" checked onchange="handleAllPointsToggle(this.checked)">
+        <span>Show all Available Argo Points in Ocean</span>
       </label>
     </div>
 
@@ -1915,7 +2112,7 @@
               <span class="prop-icon">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 19 19 12"/><line x1="5" y1="5" x2="19" y2="5"/></svg>
               </span>
-              <span>Max Depth</span>
+              <span>Profile Max Depth</span>
             </div>
             <div class="prop-val" id="argoValMaxDepth">—</div>
           </div>
@@ -2097,6 +2294,28 @@
       </div>
     </div>
 
+    <!-- 🧂 Real-Time Sea Surface Salinity Movable Color Scale Legend -->
+    <div id="salinityLegendPanel" class="salinity-legend-panel" title="Drag header to move · Double-click to reset position">
+      <div id="salinityLegendDragHandle" class="salinity-legend-header">
+        <span class="salinity-drag-title">
+          <span class="salinity-drag-grip">⋮⋮</span>
+          <span>Sea Surface Salinity</span>
+        </span>
+        <span id="salinityLiveTag" class="salinity-live-tag">LIVE ARGO</span>
+      </div>
+      <div class="salinity-bar-wrap">
+        <div id="salinityGradientBar" class="salinity-gradient-bar"></div>
+        <div id="salinityActiveMarker" class="salinity-active-marker"></div>
+      </div>
+      <div id="salinityLegendLabels" class="salinity-legend-labels">
+        <span>30</span><span>31</span><span>32</span><span>33</span><span>34</span><span>35</span><span>36</span><span>37</span><span>38</span>
+      </div>
+      <div class="salinity-legend-footer">
+        <span>Practical Salinity Units (PSU)</span>
+        <span id="salinityRangeText">—</span>
+      </div>
+    </div>
+
     <!-- Mouse Controls Hint -->
     <div class="hud-controls glass-panel">
       <span>🖱️ <strong>Left Click:</strong> Rotate / Select Buoy</span>
@@ -2241,32 +2460,52 @@
       let searchQuery = "";
       let argoIdQuery = "";
       let showAllPoints = true;
+      let requestedArgoCount = null;
+      let maxAvailableArgo = 0;
+
+      function syncArgoCountControls(shownCount, totalAvailable) {
+        maxAvailableArgo = totalAvailable || 0;
+        const maxEl = document.getElementById('maxAvailableArgoCount');
+        const showingEl = document.getElementById('showingArgoCount');
+        const reqInput = document.getElementById('argoRequiredCountInput');
+
+        if (maxEl) maxEl.textContent = maxAvailableArgo > 0 ? String(maxAvailableArgo) : '—';
+        if (showingEl) showingEl.textContent = String(shownCount ?? 0);
+        if (reqInput && maxAvailableArgo > 0) {
+          reqInput.max = String(maxAvailableArgo);
+          if (showAllPoints) {
+            reqInput.value = String(maxAvailableArgo);
+          } else if (document.activeElement !== reqInput && requestedArgoCount == null && (searchQuery || argoIdQuery)) {
+            reqInput.value = String(shownCount ?? 0);
+          }
+        }
+      }
+      window.syncArgoCountControls = syncArgoCountControls;
 
       function applyArgoFilters() {
         if (window.filterArgoPoints) {
-          window.filterArgoPoints(searchQuery, showAllPoints, argoIdQuery);
+          window.filterArgoPoints(searchQuery, showAllPoints, argoIdQuery, requestedArgoCount);
         }
       }
 
-      // Set when the user manually un-ticks "All points": every point is
-      // hidden and the checkbox STAYS un-ticked — even with no search query —
-      // until the user re-ticks it or starts a new search.
+      // Set when the user manually un-ticks "Show all Available Argo Points in Ocean":
+      // hides every point until user ticks it again, sets a device count, or searches.
       let userHidAllPoints = false;
 
       /**
-       * Central filter-state sync. An active query (region OR Argo ID) shows
-       * only the matching points with "All points" un-ticked. A manual
-       * un-tick hides every point and sticks; a manual re-tick restores the
-       * full fleet (and clears the searches).
+       * Central filter-state sync across Search Region, Argo ID,
+       * No. of Argo Devices Required, and Show All Available checkbox.
        */
       function refreshFilterState() {
         const checkbox = document.getElementById('allPointsCheckbox');
         const hasFilter = searchQuery.length > 0 || argoIdQuery.length > 0;
-        if (hasFilter) {
-          userHidAllPoints = false; // a new search overrides a manual hide
+        const hasCustomLimit = requestedArgoCount !== null && maxAvailableArgo > 0 && requestedArgoCount < maxAvailableArgo;
+
+        if (hasFilter || hasCustomLimit) {
+          userHidAllPoints = false;
           showAllPoints = false;
         } else if (userHidAllPoints) {
-          showAllPoints = false; // manual hide-all sticks — never force back on
+          showAllPoints = false;
         } else {
           showAllPoints = true;
         }
@@ -2279,31 +2518,66 @@
         refreshFilterState();
       }
 
-      /**
-       * Argo ID search: typing a WMO number shows only that float on the
-       * globe (with "All points" un-ticked). Ticking "All points" again
-       * clears the ID query and restores the full fleet.
-       */
       function handleArgoIdSearch(query) {
         argoIdQuery = query.trim();
         refreshFilterState();
+      }
+
+      function handleRequiredCountChange(rawVal) {
+        const str = String(rawVal || '').trim();
+        if (str === '') {
+          requestedArgoCount = null;
+          refreshFilterState();
+          return;
+        }
+        let n = parseInt(str, 10);
+        if (!Number.isFinite(n)) return;
+        if (maxAvailableArgo > 0 && n > maxAvailableArgo) {
+          n = maxAvailableArgo;
+          const reqInput = document.getElementById('argoRequiredCountInput');
+          if (reqInput) reqInput.value = String(n);
+        }
+        if (n < 0) n = 0;
+
+        if (maxAvailableArgo > 0 && n >= maxAvailableArgo && !searchQuery && !argoIdQuery) {
+          requestedArgoCount = null;
+          userHidAllPoints = false;
+          showAllPoints = true;
+          const checkbox = document.getElementById('allPointsCheckbox');
+          if (checkbox) checkbox.checked = true;
+          applyArgoFilters();
+          return;
+        }
+
+        requestedArgoCount = n;
+        userHidAllPoints = n === 0;
+        refreshFilterState();
+      }
+
+      function setMaxRequiredArgo() {
+        const checkbox = document.getElementById('allPointsCheckbox');
+        if (checkbox) checkbox.checked = true;
+        handleAllPointsToggle(true);
       }
 
       function handleAllPointsToggle(checked) {
         showAllPoints = checked;
         userHidAllPoints = !checked;
         if (checked) {
-          // Re-ticked by hand: clear both searches and show every Argo point
           searchQuery = "";
           argoIdQuery = "";
+          requestedArgoCount = null;
           const regionInput = document.getElementById('regionSearchInput');
           const idInput = document.getElementById('argoIdSearchInput');
+          const reqInput = document.getElementById('argoRequiredCountInput');
           if (regionInput) regionInput.value = "";
           if (idInput) idInput.value = "";
+          if (reqInput && maxAvailableArgo > 0) reqInput.value = String(maxAvailableArgo);
+        } else {
+          requestedArgoCount = null;
+          const reqInput = document.getElementById('argoRequiredCountInput');
+          if (reqInput) reqInput.value = "0";
         }
-        // Un-ticked by hand: hide EVERY point. With no query the globe simply
-        // shows zero points until the user re-ticks the box — it is never
-        // force-restored.
         applyArgoFilters();
       }
 

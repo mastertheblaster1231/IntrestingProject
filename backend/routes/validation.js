@@ -6,6 +6,7 @@ import { BGC_UNITS, BGC_VARIABLES, discoverBgcFloats, fetchBgcProfile } from '..
 import { discoverModelDatasets, fetchModelPoint, isModelConfigured } from '../services/modelGrid.js';
 import { CURRENTS_SOURCE, fetchCurrentVectors } from '../services/currentsGrid.js';
 import {
+  computeSeawaterDensity,
   predictBiogeochemistry,
   predictCurrentSpeed,
   warmupAiPredictor,
@@ -16,8 +17,10 @@ import {
   calculateCyclonePrediction,
   calculateVolcanoPrediction,
   extractAbyssalPlumeFromProfile,
+  fetchActiveCyclones,
   fetchLiveAtmosphere,
   fetchNearbySeismicity,
+  fetchVolcanoAlertStatus,
   findNearestVolcano,
 } from '../services/hazardPredictors.js';
 import { round } from '../services/sanitize.js';
@@ -108,7 +111,7 @@ function buildVerificationLinks({ pid, cycleNumber, observedTime, modelTime, nea
   const timeStart = observedTime
     ? new Date(new Date(observedTime).getTime() - 48 * 3600000).toISOString().slice(0, 19) + 'Z'
     : 'now-60days';
-  const queryFields = 'platform_number,cycle_number,time,latitude,longitude,pres,temp,psal,temp_qc,psal_qc';
+  const queryFields = 'platform_number,cycle_number,time,latitude,longitude,data_mode,platform_type,wmo_inst_type,pres,pres_adjusted,temp,temp_adjusted,temp_qc,psal,psal_adjusted,psal_qc';
   const ifremerBase = 'https://erddap.ifremer.fr/erddap/tabledap/ArgoFloats';
   const ifremerConstraints = `?${queryFields}&platform_number=${safePid}${cycleFilter}&time%3E=${encodeURIComponent(timeStart)}&orderBy(%22pres%22)`;
 
@@ -160,13 +163,36 @@ router.get('/profile/:platform_number', async (req, res) => {
   const errors = [];
   if (bgc.status === 'rejected') errors.push(`bgc: ${bgc.reason.message}`);
 
+  const activeSensors = [...(p.sensors || [])];
+  if (bgc.status === 'fulfilled' && bgc.value?.available) {
+    if (bgc.value.available.doxy) activeSensors.push('DOXY');
+    if (bgc.value.available.chla) activeSensors.push('CHLA');
+    if (bgc.value.available.bbp700) activeSensors.push('BBP700');
+  }
+
   res.json({
     platform_number: pid,
     cycle_number: p.cycle_number,
     time: p.time,
+    data_age_days: p.data_age_days,
+    data_age_label: p.data_age_label,
     requested_time: atTime,
     lat: p.lat,
     lon: p.lon,
+    profile_max_depth: p.profile_max_depth,
+    hardware: {
+      ...(p.hardware || {}),
+      sensors: activeSensors,
+    },
+    platform_type: p.platform_type,
+    wmo_inst_type: p.wmo_inst_type,
+    data_centre: p.data_centre,
+    project_name: p.project_name,
+    sensors: activeSensors,
+    data_mode: p.data_mode,
+    drift_velocity: p.drift_velocity,
+    qc_audit: p.qc_audit,
+    qc_badge: p.qc_badge,
     mode: atTime ? 'HISTORICAL' : 'LIVE',
     source: 'ifremer-erddap',
     verification: buildVerificationLinks({
@@ -277,7 +303,6 @@ async function handleDepthSlice(req, res) {
     variables[v] = bgcLevels.length ? round(interpolateAt(bgcLevels, depth, v), 4) : null;
   }
 
-  // Hybrid AI prediction when hardware BGC or ADCP sensors are absent
   const [aiBgc, aiCur] = await Promise.all([
     predictBiogeochemistry({
       temp: tempVal,
@@ -293,7 +318,7 @@ async function handleDepthSlice(req, res) {
       depth,
       temp: tempVal,
       surfaceTemp,
-      time: p.time,
+      driftVelocity: p.drift_velocity,
     }),
   ]);
 
@@ -323,18 +348,73 @@ async function handleDepthSlice(req, res) {
   res.json({
     platform_number: pid,
     requested_depth: depth,
+    profile_max_depth: p.profile_max_depth,
     timestamp: p.time,
+    data_age_days: p.data_age_days,
+    data_age_label: p.data_age_label,
+    hardware: p.hardware,
+    data_mode: p.data_mode,
+    qc_audit: p.qc_audit,
+    qc_badge: p.qc_badge,
+    drift_velocity: p.drift_velocity,
     interpolation: 'linear between measured levels',
     primary_oceanographic_variables: variables,
+    direct_ctd_sensors: {
+      temperature_c: { value: variables.temperature_c, unit: '°C', badge: p.qc_badge },
+      salinity_psu: { value: variables.salinity_psu, unit: 'PSU', badge: p.qc_badge },
+      pressure_dbar: { value: depth, unit: 'dbar', badge: p.qc_badge },
+    },
+    estimated_variables: {
+      doxy: {
+        value: variables.doxy,
+        unit: BGC_UNITS.doxy,
+        measured: rawDoxy !== null,
+        badge: rawDoxy !== null ? 'Measured (BGC-Argo QC 1–2)' : 'Estimated — Not Measured',
+        sigma: rawDoxy !== null ? null : aiBgc?.uncertainty?.doxy ?? 8.5,
+      },
+      chla: {
+        value: variables.chla,
+        unit: BGC_UNITS.chla,
+        measured: rawChla !== null,
+        badge: rawChla !== null ? 'Measured (BGC-Argo QC 1–2)' : 'Estimated — Not Measured',
+        sigma: rawChla !== null ? null : aiBgc?.uncertainty?.chla ?? 0.12,
+      },
+      current_speed: {
+        value: variables.current_speed_m_s,
+        direction_deg: variables.current_direction_deg,
+        unit: 'm/s',
+        label: aiCur.label,
+        badge: 'Estimated — Not Measured',
+        sigma: aiCur.uncertainty ?? 0.12,
+      },
+      par: {
+        value: aiBgc.par,
+        unit: 'µmol/m²·s',
+        badge: 'Estimated — Not Measured',
+        sigma: aiBgc?.uncertainty?.par ?? null,
+      },
+      cdom: {
+        value: aiBgc.cdom,
+        unit: 'ppb',
+        badge: 'Estimated — Not Measured',
+        sigma: aiBgc?.uncertainty?.cdom ?? 0.25,
+      },
+    },
     bgc_optics_and_diagnostics: {
       seawater_density_kg_m3: aiBgc.density,
+      sigma_theta_kg_m3: aiBgc.sigmaTheta,
       sound_speed_m_s: aiBgc.soundSpeed,
       par_umol_m2_s: aiBgc.par,
+      par_daily_mean_umol_m2_s: aiBgc.parDailyMean,
+      par_note: aiBgc.parNote,
       cdom_ppb: aiBgc.cdom,
     },
     ai_prediction: {
       enabled: true,
       is_predicted: isPredicted,
+      badge: 'Estimated — Not Measured',
+      uncertainty: aiBgc.uncertainty,
+      bgc_blend_rule: aiBgc.bgcBlendRule,
       method: aiBgc.method,
       current_method: aiCur.method,
       inputs: aiBgc.inputs,
@@ -357,13 +437,15 @@ async function handleDepthSlice(req, res) {
     metadata: {
       coordinates: { lat: p.lat, lon: p.lon },
       cycle_number: p.cycle_number,
+      profile_max_depth: p.profile_max_depth,
+      hardware: p.hardware,
       data_source: 'ifremer-erddap',
-      bgc_source: bgc.status === 'fulfilled' ? 'ifremer-erddap-bgc' : 'ai-virtual-sensor',
+      bgc_source: bgc.status === 'fulfilled' ? 'ifremer-erddap-bgc' : 'canyon-satellite-estimate',
       measured_depth_range: p.levels.length
         ? [p.levels[0].depth, p.levels[p.levels.length - 1].depth]
         : null,
       notes:
-        'Missing BGC / current speed sensors are estimated via physics-informed CANYON-style AI and baroclinic geostrophic shear from live T, S, depth & coordinates.',
+        'Direct CTD sensors accept strict QC 1–2 only. Unmeasured BGC/optics use CANYON-style CTD estimation and satellite CoastWatch VIIRS + Morel & Berthon (1989) with explicit ±σ uncertainty.',
     },
     errors: bgc.status === 'rejected' ? [`bgc: ${bgc.reason.message}`] : [],
   });
@@ -378,40 +460,29 @@ router.get('/model/point', async (req, res) => {
   const lat = parseFloat(req.query.lat);
   const lon = parseFloat(req.query.lon);
   const depth = Math.max(0, Math.min(2100, parseFloat(req.query.depth) || 0));
+  const provider = req.query.provider ? String(req.query.provider).trim() : 'auto';
+  const densityHint = parseFloat(req.query.density);
 
   if (Number.isNaN(lat) || Number.isNaN(lon)) {
     return asError(res, 400, 'lat and lon are required');
   }
 
   try {
-    const result = await fetchModelPoint({ lat, lon, depth, time: req.query.time });
-    const modT = result.variables?.temperature ?? null;
-    const modS = result.variables?.salinity ?? null;
-
-    const [aiModBgc, aiModCur] = await Promise.all([
-      predictBiogeochemistry({
-        temp: modT,
-        salinity: modS,
-        depth,
-        lat,
-        lon,
-        time: req.query.time || null,
-      }),
-      predictCurrentSpeed({
-        lat,
-        lon,
-        depth,
-        temp: modT,
-        time: req.query.time || null,
-      }),
-    ]);
+    const result = await fetchModelPoint({
+      lat,
+      lon,
+      depth,
+      time: req.query.time,
+      provider,
+      densityKgM3: Number.isFinite(densityHint) ? densityHint : null,
+    });
 
     const enrichedModel = {
       ...(result.variables || {}),
-      dissolved_oxygen: aiModBgc?.doxy ?? null,
-      chlorophyll: aiModBgc?.chla ?? null,
-      current_speed: aiModCur?.speed ?? null,
-      current_direction: aiModCur?.directionDeg ?? null,
+      dissolved_oxygen: result.bgc_in_model ? (result.variables?.dissolved_oxygen ?? null) : null,
+      chlorophyll: result.bgc_in_model ? (result.variables?.chlorophyll ?? null) : null,
+      current_speed: result.variables?.current_speed ?? null,
+      current_direction: result.variables?.current_direction ?? null,
     };
 
     res.json({
@@ -419,13 +490,14 @@ router.get('/model/point', async (req, res) => {
       variables: enrichedModel,
       model: enrichedModel,
       ai_predicted: {
-        temperature: modT == null,
-        salinity: modS == null,
-        dissolved_oxygen: aiModBgc?.doxy != null,
-        chlorophyll: aiModBgc?.chla != null,
-        current_speed: aiModCur?.speed != null,
+        temperature: false,
+        salinity: false,
+        dissolved_oxygen: false,
+        chlorophyll: false,
+        current_speed: false,
+        current_direction: false,
       },
-      prediction_method: aiModBgc?.method,
+      prediction_method: null,
       data_source: result.source ?? null,
       depth,
     });
@@ -472,7 +544,7 @@ function emptyValidationResponse(pid, depth, requestedTime, reason) {
       observed_source: null,
       reason,
     })),
-    qc: 'Argo QC flags 1, 2, 5 accepted; values outside physical range rejected',
+    qc: 'Argo QC flags 1 (Good) & 2 (Probably Good) only; unmeasured estimates flagged separately',
     errors: [],
   };
 }
@@ -501,6 +573,7 @@ async function handleValidation(req, res) {
   const parsedDepth = parseFloat(req.query.depth);
   const depth = Math.max(0, Math.min(2100, Number.isFinite(parsedDepth) ? parsedDepth : 15));
   const rawTime = req.query.time ? String(req.query.time).trim() : null;
+  const provider = req.query.provider ? String(req.query.provider).trim() : 'auto';
 
   if (!pid) return asError(res, 400, 'platform_number is required');
 
@@ -540,22 +613,29 @@ async function handleValidation(req, res) {
   };
 
   let model = { available: false, reason: 'not requested', variables: {} };
+  const inSituDensity = computeSeawaterDensity(rawObserved.temp ?? 20, rawObserved.psal ?? 35, depth);
   if (p.lat !== null && p.lon !== null) {
     try {
-      // Pass the CYCLE's own time (p.time), not the requested time — the
-      // model should be compared at the moment the float actually measured,
-      // which is what "delta" is supposed to mean.
-      model = await fetchModelPoint({ lat: p.lat, lon: p.lon, depth, time: p.time });
+      // Pass the CYCLE's own time (p.time) and requested model cascade provider
+      model = await fetchModelPoint({
+        lat: p.lat,
+        lon: p.lon,
+        depth,
+        time: p.time,
+        provider,
+        densityKgM3: inSituDensity,
+      });
     } catch (err) {
       model = { available: false, reason: err.message, variables: {} };
     }
   }
 
-  const modTemp = model.available ? (model.variables.temperature ?? null) : null;
-  const modPsal = model.available ? (model.variables.salinity ?? null) : null;
+  const modTemp = model.available ? (model.variables?.temperature ?? null) : null;
+  const modPsal = model.available ? (model.variables?.salinity ?? null) : null;
+  const hasMatchedModel = Boolean(model.available && (modTemp !== null || model.variables?.current_speed !== null));
   const surfaceTemp = p.levels[0]?.temp ?? rawObserved.temp;
 
-  const [aiObsBgc, aiModBgc, aiCurObs, aiCurMod] = await Promise.all([
+  const [aiObsBgc, aiCurObs] = await Promise.all([
     rawObserved.doxy === null || rawObserved.chla === null
       ? predictBiogeochemistry({
           temp: rawObserved.temp,
@@ -566,29 +646,13 @@ async function handleValidation(req, res) {
           time: p.time,
         })
       : Promise.resolve(null),
-    predictBiogeochemistry({
-      temp: modTemp ?? rawObserved.temp,
-      salinity: modPsal ?? rawObserved.psal,
-      depth,
-      lat: p.lat,
-      lon: p.lon,
-      time: p.time,
-    }),
     predictCurrentSpeed({
       lat: p.lat,
       lon: p.lon,
       depth,
       temp: rawObserved.temp,
       surfaceTemp,
-      time: p.time,
-    }),
-    predictCurrentSpeed({
-      lat: p.lat,
-      lon: p.lon,
-      depth,
-      temp: modTemp ?? rawObserved.temp,
-      surfaceTemp,
-      time: p.time,
+      driftVelocity: p.drift_velocity,
     }),
   ]);
 
@@ -598,14 +662,17 @@ async function handleValidation(req, res) {
     doxy: rawObserved.doxy ?? aiObsBgc?.doxy ?? null,
     chla: rawObserved.chla ?? aiObsBgc?.chla ?? null,
     curr: aiCurObs?.speed ?? null,
+    curr_dir: aiCurObs?.directionDeg ?? null,
   };
 
+  // Strict Model Authenticity: NEVER copy/fake Chl-a or Dissolved Oxygen on physics-only models (HYCOM/Open-Meteo/INCOIS)
   const modelFilled = {
     temperature: modTemp,
     salinity: modPsal,
-    dissolved_oxygen: aiModBgc?.doxy ?? null,
-    chlorophyll: aiModBgc?.chla ?? null,
-    current_speed: aiCurMod?.speed ?? null,
+    dissolved_oxygen: hasMatchedModel && model.bgc_in_model ? (model.variables?.dissolved_oxygen ?? null) : null,
+    chlorophyll: hasMatchedModel && model.bgc_in_model ? (model.variables?.chlorophyll ?? null) : null,
+    current_speed: hasMatchedModel ? (model.variables?.current_speed ?? null) : null,
+    current_direction: hasMatchedModel ? (model.variables?.current_direction ?? null) : null,
   };
 
   const pair = (key, name, unit, modelKey) => {
@@ -615,39 +682,67 @@ async function handleValidation(req, res) {
       key === 'curr'
         ? obs !== null
         : (key === 'doxy' || key === 'chla') && rawObserved[key] === null && obs !== null;
-    const modIsPred = (key === 'doxy' || key === 'chla' || key === 'curr') && mod !== null;
+    const modIsPred = false; // Model column holds genuine numerical model fields only (CMEMS/HYCOM/Open-Meteo/INCOIS)
+    const isBgcVar = key === 'doxy' || key === 'chla';
+    const notInPhysicsModel = isBgcVar && model.available && !model.bgc_in_model;
 
     const methodDesc =
       key === 'curr'
         ? aiCurObs.method
-        : obsIsPred || modIsPred
-          ? `${(aiObsBgc || aiModBgc)?.method || 'CANYON-style Physics/NN AI'} (from T, S, Depth=${depth}m)`
+        : obsIsPred
+          ? `${aiObsBgc?.method || 'CANYON-style CTD Estimate'} (from T, S, Depth=${depth}m)`
           : null;
+
+    const sigma =
+      key === 'doxy' && obsIsPred
+        ? aiObsBgc?.uncertainty?.doxy ?? 8.5
+        : key === 'chla' && obsIsPred
+          ? aiObsBgc?.uncertainty?.chla ?? 0.12
+          : key === 'curr' && obsIsPred
+            ? aiCurObs?.uncertainty ?? 0.12
+            : null;
+
+    const residualTag =
+      key === 'temp' || key === 'psal'
+        ? 'In-Situ Validation (CTD vs Model)'
+        : obsIsPred
+          ? 'Est. vs Model'
+          : 'In-Situ Validation (BGC-Argo vs Model)';
 
     return {
       key,
       name,
       unit,
+      sensor_group: (key === 'temp' || key === 'psal') ? 'direct_ctd' : (obsIsPred ? 'estimated' : 'direct_bgc'),
+      badge: obs === null ? 'Unavailable' : obsIsPred ? 'Estimated — Not Measured' : p.qc_badge,
+      residual_tag: residualTag,
+      sigma,
       observed: obs,
       model: mod,
+      model_status: mod !== null ? (model.badge || model.source) : notInPhysicsModel ? 'Not in Physics Model' : 'Unavailable',
       delta: obs !== null && mod !== null ? round(obs - mod, 3) : null,
       observed_is_predicted: obsIsPred,
       model_is_predicted: modIsPred,
       prediction_method: methodDesc,
-      prediction_inputs: obsIsPred || modIsPred ? (aiObsBgc || aiModBgc)?.inputs : null,
+      prediction_inputs: obsIsPred ? aiObsBgc?.inputs : null,
+      current_label: key === 'curr' ? aiCurObs?.label : null,
+      observed_direction_deg: key === 'curr' ? observed.curr_dir : null,
+      model_direction_deg: key === 'curr' ? modelFilled.current_direction : null,
       observed_source:
         obs === null
           ? null
-          : obsIsPred
-            ? 'ai-virtual-sensor'
-            : key === 'doxy' || key === 'chla'
-              ? 'ifremer-erddap-bgc'
-              : 'ifremer-erddap',
+          : key === 'curr'
+            ? (aiCurObs?.isLiveSurface ? 'noaa-coastwatch-altimetry' : 'estimated-not-measured')
+            : obsIsPred
+              ? 'estimated-not-measured'
+              : key === 'doxy' || key === 'chla'
+                ? 'ifremer-erddap-bgc'
+                : 'ifremer-erddap',
       reason:
         obs === null
           ? `no ${name} measurement at ${depth} m on this float${atTime ? ' near the requested time' : ''}`
           : mod === null
-            ? 'model value unavailable'
+            ? (notInPhysicsModel ? 'Not in Physics Model' : (model.reason || 'time-aligned model value unavailable'))
             : null,
     };
   };
@@ -656,31 +751,58 @@ async function handleValidation(req, res) {
     platform_number: pid,
     cycle_number: p.cycle_number,
     depth_level: `${depth}m`,
+    selected_depth: depth,
+    profile_max_depth: p.profile_max_depth,
     time: p.time,
+    data_age_days: p.data_age_days,
+    data_age_label: p.data_age_label,
     requested_time: atTime,
     location: { lat: p.lat, lon: p.lon },
+    hardware: p.hardware,
+    data_mode: p.data_mode,
+    drift_velocity: p.drift_velocity,
     model: {
       available: model.available,
+      provider: model.provider ?? null,
+      badge: model.badge ?? null,
       reason: model.reason,
       source: model.source ?? null,
-      time: model.variables?.temperature_time || model.variables?.salinity_time || null,
+      model_depth: model.model_depth ?? depth,
+      bgc_in_model: Boolean(model.bgc_in_model),
+      bgc_status: model.bgc_status || 'Not in Physics Model',
+      time: model.matched_time || model.variables?.temperature_time || model.variables?.salinity_time || null,
+      matched_time: model.matched_time ?? null,
+      dataset_max_time: model.dataset_max_time ?? null,
+      can_snap_incois: Boolean(model.can_snap_incois),
+      snap_target_date: model.snap_target_date ?? null,
+      time_aligned: model.time_aligned ?? false,
+      time_lag_days: model.time_lag_days ?? null,
+      cascade_tried: model.cascade_tried ?? null,
     },
     verification: buildVerificationLinks({
       pid,
       cycleNumber: p.cycle_number,
       observedTime: p.time,
-      modelTime: model.variables?.temperature_time || model.variables?.salinity_time || null,
-      nearestBgcPid: (aiObsBgc || aiModBgc)?.nearestBgcAnchor?.platformNumber || null,
+      modelTime: model.matched_time || model.variables?.temperature_time || model.variables?.salinity_time || null,
+      nearestBgcPid: aiObsBgc?.nearestBgcAnchor?.platformNumber || null,
     }),
     ai_diagnostics: {
-      density_kg_m3: (aiObsBgc || aiModBgc)?.density ?? null,
-      sound_speed_m_s: (aiObsBgc || aiModBgc)?.soundSpeed ?? null,
-      par_umol_m2_s: (aiObsBgc || aiModBgc)?.par ?? null,
-      cdom_ppb: (aiObsBgc || aiModBgc)?.cdom ?? null,
-      nearest_bgc_anchor: (aiObsBgc || aiModBgc)?.nearestBgcAnchor ?? null,
+      density_kg_m3: aiObsBgc?.density ?? inSituDensity ?? null,
+      sigma_theta_kg_m3: aiObsBgc?.sigmaTheta ?? null,
+      sound_speed_m_s: aiObsBgc?.soundSpeed ?? null,
+      par_umol_m2_s: aiObsBgc?.par ?? null,
+      par_daily_mean_umol_m2_s: aiObsBgc?.parDailyMean ?? null,
+      par_note: aiObsBgc?.parNote ?? null,
+      par_sigma: aiObsBgc?.uncertainty?.par ?? null,
+      cdom_ppb: aiObsBgc?.cdom ?? null,
+      cdom_sigma: aiObsBgc?.uncertainty?.cdom ?? null,
+      nearest_bgc_anchor: aiObsBgc?.nearestBgcAnchor ?? null,
+      bgc_blend_rule: aiObsBgc?.bgcBlendRule ?? null,
+      estimated_badge: 'Estimated — Not Measured',
     },
     variables: VARIABLE_DEFS.map(([key, name, unit, modelKey]) => pair(key, name, unit, modelKey)),
-    qc: 'Argo QC flags 1, 2, 5 accepted; AI virtual sensors clearly marked for unequipped BGC/current parameters',
+    qc_audit: p.qc_audit,
+    qc: `${p.qc_badge} · Strictly QC 1 (Good) & 2 (Probably Good); unmeasured estimates labeled "Estimated — Not Measured" with ±σ`,
     errors: bgc.status === 'rejected' ? [`bgc: ${bgc.reason.message}`] : [],
   });
 }
@@ -740,35 +862,53 @@ router.get('/hazards/cyclone', async (req, res) => {
     return Number.isFinite(v) ? v : undefined;
   };
 
-  let argoDerived = null;
+  let coreProfile = null;
   let profileTime = null;
   if (pid) {
     try {
-      const p = await fetchCoreProfile(pid);
-      argoDerived = buildCycloneInputsFromArgoProfile(p);
-      profileTime = p.time;
+      coreProfile = await fetchCoreProfile(pid);
+      profileTime = coreProfile.time;
     } catch (_) {
       // Allow manual/override calculator inputs even if float unavailable
     }
   }
 
-  const targetLat = numOpt('lat') ?? argoDerived?.lat ?? 12.0;
-  const targetLon = numOpt('lon') ?? argoDerived?.lon ?? 85.0;
-  const atmo = await fetchLiveAtmosphere({ lat: targetLat, lon: targetLon });
+  const targetLat = numOpt('lat') ?? coreProfile?.lat ?? 12.0;
+  const targetLon = numOpt('lon') ?? coreProfile?.lon ?? 85.0;
+
+  const [atmo, activeCycloneFeed] = await Promise.all([
+    fetchLiveAtmosphere({ lat: targetLat, lon: targetLon }),
+    fetchActiveCyclones(targetLat, targetLon),
+  ]);
+
+  const argoDerived = coreProfile
+    ? buildCycloneInputsFromArgoProfile(coreProfile, atmo.marineSstC)
+    : null;
 
   const prediction = calculateCyclonePrediction({
-    sst: numOpt('sst') ?? argoDerived?.sst ?? 29.0,
+    sst: numOpt('sst') ?? argoDerived?.sst ?? atmo.marineSstC ?? 28.5,
     d26: numOpt('d26') ?? argoDerived?.d26 ?? 75,
     d20: numOpt('d20') ?? argoDerived?.d20 ?? 135,
     tchp: numOpt('tchp') ?? argoDerived?.tchp ?? null,
     salinitySfc: numOpt('salinity_sfc') ?? argoDerived?.salinitySfc ?? 33.8,
     salinity50: numOpt('salinity_50') ?? argoDerived?.salinity50 ?? 34.6,
+    ild: argoDerived?.ild ?? null,
+    mld: argoDerived?.mld ?? null,
+    blt: argoDerived?.blt ?? null,
+    deltaS50: argoDerived?.deltaS50 ?? null,
     lat: targetLat,
     lon: targetLon,
-    rh600: numOpt('rh600') ?? (atmo.live ? atmo.rh600Pct : 72),
-    windShear: numOpt('wind_shear') ?? (atmo.live ? atmo.windShearMs : 9.0),
-    outflowTempC: numOpt('outflow_temp') ?? (atmo.live ? atmo.outflowTemp100hPaC : -73),
-    envPressureHpa: numOpt('p_env') ?? (atmo.live ? atmo.pressureMslHpa : 1008),
+    airTemp2mC: numOpt('t2m') ?? (atmo.live ? atmo.airTemp2mC : null),
+    rh2mPct: numOpt('rh2m') ?? (atmo.live ? atmo.rh2mPct : null),
+    rh600: numOpt('rh600') ?? (atmo.live ? atmo.rh600Pct : null),
+    windShear: numOpt('wind_shear') ?? (atmo.live ? atmo.windShearMs : null),
+    outflowTempC: numOpt('outflow_temp') ?? (atmo.live ? atmo.outflowTemp100hPaC : null),
+    envPressureHpa: numOpt('p_env') ?? (atmo.live ? atmo.pressureMslHpa : null),
+    wind10mKt: atmo.live ? atmo.wind10mKt : null,
+    zeta850: atmo.live ? atmo.zeta850 : null,
+    zetaSource: atmo.live ? atmo.zetaSource : null,
+    activeCycloneFeed,
+    sstSource: argoDerived?.sstSource ?? (atmo.marineSstC != null ? 'Open-Meteo Marine SST' : 'Manual / Climatology'),
   });
 
   res.json({
@@ -784,7 +924,7 @@ router.get('/hazards/cyclone', async (req, res) => {
 
 /**
  * Volcano, Mogi Deformation, Hydrostatic Explosivity & Tsunami ETA Predictor.
- * Combines Indian Ocean volcano catalog + live USGS seismicity + Argo abyssal plume.
+ * Combines Indian Ocean volcano catalog + live USGS seismicity + GVP Weekly + Argo plume (<=100km gate).
  */
 router.get('/hazards/volcano', async (req, res) => {
   const numOpt = (q) => {
@@ -793,27 +933,20 @@ router.get('/hazards/volcano', async (req, res) => {
     return Number.isFinite(v) ? v : undefined;
   };
 
+  const simulationMode = req.query.simulation === 'true' || req.query.simulation === '1';
   const pid = String(req.query.platform_number || req.query.floatId || '')
     .replace(/^argo-/i, '')
     .trim();
 
   let obsLat = numOpt('lat');
   let obsLon = numOpt('lon');
-  let argoPlume = {
-    available: false,
-    deepestDepthM: null,
-    deepestTempC: null,
-    expectedBaselineTempC: null,
-    abyssalTempAnomalyC: 0,
-    thermalPlumeStatus: 'No Argo profile attached',
-  };
+  let coreProfile = null;
 
   if (pid) {
     try {
-      const p = await fetchCoreProfile(pid);
-      obsLat = obsLat ?? p.lat;
-      obsLon = obsLon ?? p.lon;
-      argoPlume = extractAbyssalPlumeFromProfile(p);
+      coreProfile = await fetchCoreProfile(pid);
+      obsLat = obsLat ?? coreProfile.lat;
+      obsLon = obsLon ?? coreProfile.lon;
     } catch (_) {
       // Optional float enrichment
     }
@@ -824,7 +957,22 @@ router.get('/hazards/volcano', async (req, res) => {
     (volcanoId && VOLCANO_CATALOG.find((v) => v.id === volcanoId)) ||
     findNearestVolcano(obsLat ?? 12.278, obsLon ?? 93.858);
 
-  const seismic = await fetchNearbySeismicity(targetVolc.lat, targetVolc.lon, 400, 30);
+  const [seismic, alertStatus] = await Promise.all([
+    fetchNearbySeismicity(targetVolc.lat, targetVolc.lon, 150, 30),
+    fetchVolcanoAlertStatus(targetVolc),
+  ]);
+
+  const argoPlume = coreProfile
+    ? extractAbyssalPlumeFromProfile(coreProfile, targetVolc)
+    : {
+        available: false,
+        inRange: false,
+        distanceKm: null,
+        weight: 0,
+        deltaThetaC: null,
+        hydrothermalAnomalyFlag: false,
+        thermalPlumeStatus: 'No Argo profile attached',
+      };
 
   const prediction = calculateVolcanoPrediction({
     volcanoId: targetVolc.id,
@@ -832,15 +980,20 @@ router.get('/hazards/volcano', async (req, res) => {
     lon: targetVolc.lon,
     observerLat: obsLat ?? targetVolc.lat,
     observerLon: obsLon ?? targetVolc.lon,
-    vtQuakesPerDay: numOpt('vt_quakes') ?? (seismic.live ? seismic.quakesPerDay : 6),
-    maxMagnitude: numOpt('max_mag') ?? (seismic.live && seismic.maxMagnitude != null ? seismic.maxMagnitude : 2.5),
-    upliftCm: numOpt('uplift_cm') ?? 4.5,
-    tiltUrad: numOpt('tilt_urad') ?? 12.0,
+    simulationMode,
+    seismicData: seismic,
+    plumeData: argoPlume,
+    alertStatus,
+    simQuakes30d: simulationMode ? (numOpt('sim_quakes_30d') ?? numOpt('vt_quakes')) : null,
+    simQuakes7d: simulationMode ? numOpt('sim_quakes_7d') : null,
+    simMaxMagnitude: simulationMode ? (numOpt('sim_max_mag') ?? numOpt('max_mag')) : null,
+    upliftCm: simulationMode ? numOpt('uplift_cm') : null,
+    tiltUrad: simulationMode ? numOpt('tilt_urad') : null,
     chamberDepthKm: numOpt('chamber_km') ?? 4.5,
-    so2FluxTonnesDay: numOpt('so2_flux') ?? (targetVolc.baselineAlert === 'WATCH' ? 850 : targetVolc.baselineAlert === 'ADVISORY' ? 350 : 120),
-    abyssalTempAnomalyC: numOpt('abyssal_dt') ?? argoPlume.abyssalTempAnomalyC ?? 0,
-    ventDepthM: numOpt('vent_depth'),
-    oceanDepthM: numOpt('ocean_depth'),
+    so2FluxTonnesDay: simulationMode ? numOpt('so2_flux') : null,
+    simPlumeDeltaTheta: simulationMode ? (numOpt('sim_plume_dt') ?? numOpt('abyssal_dt')) : null,
+    ventDepthM: simulationMode ? numOpt('vent_depth') : null,
+    oceanDepthM: simulationMode ? numOpt('ocean_depth') : null,
   });
 
   res.json({
